@@ -84,13 +84,14 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const selectedDeviceIdRef = useRef<string>('');
+  const cameraRequestIdRef = useRef<number>(0);
   const isMountedRef = useRef<boolean>(true);
 
   useEffect(() => {
     selectedDeviceIdRef.current = selectedDeviceId;
   }, [selectedDeviceId]);
 
-  // Enumerate cameras when mediaDevices is available
+  // Enumerate cameras when mediaDevices is available (do NOT pre-lock deviceId before user starts camera)
   const refreshDevices = useCallback(async () => {
     if (typeof navigator !== 'undefined' && navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
       try {
@@ -98,9 +99,6 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
         const videoInputs = devices.filter((d) => d.kind === 'videoinput');
         if (!isMountedRef.current) return;
         setAvailableDevices(videoInputs);
-        if (videoInputs.length > 0 && !selectedDeviceIdRef.current) {
-          setSelectedDeviceId(videoInputs[0].deviceId);
-        }
       } catch (err) {
         console.warn('Unable to enumerate video devices', err);
       }
@@ -108,10 +106,12 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
   }, []);
 
   // Stop camera tracks cleanly (stable callback without permission state dependency)
-  const stopCamera = useCallback(() => {
+  const stopCamera = useCallback((preserveSynthetic = false) => {
+    cameraRequestIdRef.current += 1;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => {
         try {
+          track.onended = null;
           track.stop();
         } catch (e) {
           console.warn('Track stop error', e);
@@ -130,7 +130,10 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
     setCameraActive(false);
     setCameraReady(false);
     setVideoDimensions(null);
-    setCameraPermission((prev) => (prev === 'GRANTED' ? 'NOT_REQUESTED' : prev));
+    if (!preserveSynthetic) {
+      setUseSyntheticFeed(false);
+    }
+    setCameraPermission((prev) => (prev === 'GRANTED' || prev === 'REQUESTING' ? 'NOT_REQUESTED' : prev));
   }, []);
 
   const initSession = useCallback(async () => {
@@ -181,8 +184,13 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
   }, [initSession, refreshDevices, stopCamera]);
 
   // Explicit user-triggered camera start
-  const handleStartCamera = async (overrideDeviceId?: string, overrideFacingMode?: 'user' | 'environment') => {
+  const handleStartCamera = async (
+    overrideDeviceId?: string,
+    overrideFacingMode?: 'user' | 'environment',
+    preferFacingOnly = false
+  ) => {
     setCameraError(null);
+    setUseSyntheticFeed(false);
 
     // 1. Enforce secure context check
     if (
@@ -199,10 +207,13 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
     // 2. Check navigator.mediaDevices support
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setCameraPermission('NO_HARDWARE');
-      setCameraError('Camera API (navigator.mediaDevices.getUserMedia) is not supported in this browser.');
-      setUseSyntheticFeed(true);
+      setCameraError(
+        'Camera API (navigator.mediaDevices.getUserMedia) is unavailable in this browser or context. Ensure HTTPS and camera permissions are enabled.'
+      );
       return;
     }
+
+    const requestId = ++cameraRequestIdRef.current;
 
     try {
       setCameraPermission('REQUESTING');
@@ -210,32 +221,104 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
 
       // Stop any existing stream first
       if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
         streamRef.current = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
       }
 
       const activeFacing = overrideFacingMode || facingMode;
-      const activeDevId = overrideDeviceId || selectedDeviceId;
+      const activeDevId = preferFacingOnly ? '' : overrideDeviceId || selectedDeviceIdRef.current;
 
-      // Primary constraint: ideal resolution and selected facing mode
-      let stream: MediaStream;
-      try {
-        const constraints: MediaStreamConstraints = {
-          video: activeDevId
-            ? { deviceId: { exact: activeDevId }, width: { ideal: 640 }, height: { ideal: 480 } }
-            : { facingMode: activeFacing, width: { ideal: 640 }, height: { ideal: 480 } },
+      // Progressive constraint acquisition for desktop + mobile browsers
+      let stream: MediaStream | null = null;
+      const attempts: MediaStreamConstraints[] = [];
+
+      if (activeDevId) {
+        attempts.push({
+          video: { deviceId: { exact: activeDevId }, width: { ideal: 640 }, height: { ideal: 480 } },
           audio: false,
-        };
-        stream = await navigator.mediaDevices.getUserMedia(constraints);
-      } catch (firstErr: any) {
-        console.warn('Constrained camera request failed, attempting fallback to generic video: true', firstErr);
-        // Fallback: request generic video stream without strict facing/deviceId
-        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        });
+        attempts.push({
+          video: { deviceId: { ideal: activeDevId } },
+          audio: false,
+        });
       }
 
-      if (!isMountedRef.current) {
+      attempts.push({
+        video: { facingMode: { ideal: activeFacing }, width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+      attempts.push({
+        video: { facingMode: activeFacing },
+        audio: false,
+      });
+      attempts.push({
+        video: true,
+        audio: false,
+      });
+
+      let lastErr: any = null;
+      for (const constraints of attempts) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia(constraints);
+          break;
+        } catch (attemptErr: any) {
+          lastErr = attemptErr;
+          // Permission denied or hardware in use won't be fixed by relaxing constraints
+          if (
+            attemptErr?.name === 'NotAllowedError' ||
+            attemptErr?.name === 'PermissionDeniedError' ||
+            attemptErr?.name === 'SecurityError' ||
+            attemptErr?.name === 'NotReadableError' ||
+            attemptErr?.name === 'TrackStartError'
+          ) {
+            throw attemptErr;
+          }
+          console.warn('Camera constraint attempt failed, trying fallback:', constraints, attemptErr?.name);
+        }
+      }
+
+      if (!stream) {
+        throw lastErr || new Error('MediaStream acquisition failed');
+      }
+
+      if (!isMountedRef.current || cameraRequestIdRef.current !== requestId) {
         stream.getTracks().forEach((t) => t.stop());
         return;
+      }
+
+      const videoTracks = stream.getVideoTracks();
+      if (videoTracks.length === 0) {
+        stream.getTracks().forEach((t) => t.stop());
+        throw new Error('No live video track returned by camera hardware.');
+      }
+
+      const primaryTrack = videoTracks[0];
+      primaryTrack.onended = () => {
+        if (!isMountedRef.current || cameraRequestIdRef.current !== requestId) return;
+        stopCamera();
+        setCameraError('Camera stream ended or permission was revoked. Click "Start Camera" to reconnect.');
+      };
+
+      const trackSettings = primaryTrack.getSettings ? primaryTrack.getSettings() : undefined;
+      if (trackSettings?.deviceId) {
+        setSelectedDeviceId(trackSettings.deviceId);
+        selectedDeviceIdRef.current = trackSettings.deviceId;
+      }
+      if (trackSettings?.facingMode === 'user' || trackSettings?.facingMode === 'environment') {
+        setFacingMode(trackSettings.facingMode);
+      } else {
+        const lowerLabel = (primaryTrack.label || '').toLowerCase();
+        if (lowerLabel.includes('back') || lowerLabel.includes('rear') || lowerLabel.includes('environment')) {
+          setFacingMode('environment');
+        } else if (lowerLabel.includes('front') || lowerLabel.includes('user')) {
+          setFacingMode('user');
+        }
       }
 
       streamRef.current = stream;
@@ -245,38 +328,80 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
         throw new Error('Video viewport DOM element not found');
       }
 
-      // Attach stream to video element
-      video.srcObject = stream;
+      // Ensure mobile Safari / Chrome WebView playback attributes are active before binding srcObject
+      video.muted = true;
+      video.playsInline = true;
+      video.autoplay = true;
+      video.setAttribute('playsinline', 'true');
+      video.setAttribute('webkit-playsinline', 'true');
 
-      // Wait for stream metadata to load
-      await new Promise<void>((resolve) => {
-        let resolved = false;
-        const handleLoaded = () => {
-          if (!resolved) {
-            resolved = true;
+      // Make video container visible before play() so mobile browsers do not throttle decoding
+      setCameraActive(true);
+
+      const metadataPromise = new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (!done) {
+            done = true;
+            video.removeEventListener('loadedmetadata', finish);
+            video.removeEventListener('loadeddata', finish);
+            video.removeEventListener('canplay', finish);
             resolve();
           }
         };
-
-        if (video.readyState >= 2) {
-          handleLoaded();
-        } else {
-          video.onloadedmetadata = handleLoaded;
-          // Safety timeout after 2.5 seconds
-          setTimeout(handleLoaded, 2500);
-        }
+        video.addEventListener('loadedmetadata', finish, { once: true });
+        video.addEventListener('loadeddata', finish, { once: true });
+        video.addEventListener('canplay', finish, { once: true });
+        setTimeout(finish, 2500);
       });
 
-      // Call video.play() and handle promise
+      video.srcObject = stream;
+      await metadataPromise;
+
+      if (!isMountedRef.current) return;
+
       try {
         await video.play();
       } catch (playErr) {
-        console.warn('Video play() call encountered warning (might already be playing):', playErr);
+        console.warn('Video play() call encountered warning:', playErr);
       }
 
-      // Confirm actual dimensional video feed is active
-      const w = video.videoWidth || 640;
-      const h = video.videoHeight || 480;
+      // Wait briefly for actual rendered video dimensions on mobile hardware
+      if (video.videoWidth === 0 || video.videoHeight === 0) {
+        await new Promise<void>((resolve) => {
+          let elapsed = 0;
+          const step = () => {
+            if (!isMountedRef.current || (video.videoWidth > 0 && video.videoHeight > 0) || elapsed >= 1500) {
+              resolve();
+              return;
+            }
+            elapsed += 100;
+            setTimeout(step, 100);
+          };
+          setTimeout(step, 100);
+        });
+      }
+
+      if (!isMountedRef.current || cameraRequestIdRef.current !== requestId) {
+        stream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+        return;
+      }
+
+      const w = video.videoWidth || trackSettings?.width || 0;
+      const h = video.videoHeight || trackSettings?.height || 0;
+      if (w === 0 || h === 0 || primaryTrack.readyState !== 'live') {
+        stream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+        streamRef.current = null;
+        video.srcObject = null;
+        throw new Error('Camera opened, but no live video frames were delivered by the browser.');
+      }
+
       setVideoDimensions({ width: w, height: h });
 
       // ONLY now transition state to Camera Ready
@@ -285,22 +410,25 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
       setCameraReady(true);
       setUseSyntheticFeed(false);
 
-      // Refresh available device list now that permission was granted
+      // Refresh available device list now that permission was granted (unlocks real device labels)
       await refreshDevices();
     } catch (err: any) {
+      if (!isMountedRef.current || cameraRequestIdRef.current !== requestId) return;
       console.warn('Camera access denied or hardware error', err);
-      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+      const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError' || err.name === 'SecurityError') {
         setCameraPermission('DENIED');
         setCameraError(
-          'Camera permission was denied by browser or user. Allow camera permission in site settings and click Start Camera.'
+          inIframe
+            ? 'Camera access was denied or blocked by browser/frame permissions. Allow camera access in your browser site settings or open the app in a direct tab, then click Retry Camera Access.'
+            : 'Camera permission was denied by browser or user. Allow camera access in site settings and click Retry Camera Access.'
         );
       } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
         setCameraPermission('NO_HARDWARE');
-        setCameraError('No video camera hardware detected on this workstation terminal.');
-        setUseSyntheticFeed(true);
+        setCameraError('No video camera hardware detected on this terminal.');
       } else if (err.name === 'NotReadableError' || err.name === 'TrackStartError') {
         setCameraPermission('DENIED');
-        setCameraError('Camera is already in use by another application or tab. Free hardware and retry.');
+        setCameraError('Camera is already in use by another application or tab. Close other camera apps and retry.');
       } else {
         setCameraPermission('DENIED');
         setCameraError(`Camera initialization error: ${err.message || 'MediaStream acquisition failed'}`);
@@ -314,15 +442,18 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
   const handleToggleFacingMode = async () => {
     const nextFacing = facingMode === 'user' ? 'environment' : 'user';
     setFacingMode(nextFacing);
+    setSelectedDeviceId('');
+    selectedDeviceIdRef.current = '';
     if (cameraActive) {
-      await handleStartCamera(undefined, nextFacing);
+      await handleStartCamera(undefined, nextFacing, true);
     }
   };
 
   // Select specific camera device
   const handleSelectDevice = async (deviceId: string) => {
     setSelectedDeviceId(deviceId);
-    if (cameraActive) {
+    selectedDeviceIdRef.current = deviceId;
+    if (cameraActive || useSyntheticFeed) {
       await handleStartCamera(deviceId);
     }
   };
@@ -341,18 +472,24 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
       let frameHeight = 480;
 
       // Real video frame capture onto canvas
-      if (cameraActive && !useSyntheticFeed && videoRef.current) {
+      if (!useSyntheticFeed) {
         const video = videoRef.current;
+        if (!cameraActive || !cameraReady || !video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+          setVerificationError('Physical camera stream is not ready. Click "Start Camera" and wait for live video preview before verifying.');
+          return;
+        }
         const canvas = canvasRef.current || document.createElement('canvas');
-        frameWidth = video.videoWidth || 640;
-        frameHeight = video.videoHeight || 480;
+        frameWidth = video.videoWidth;
+        frameHeight = video.videoHeight;
         canvas.width = frameWidth;
         canvas.height = frameHeight;
         const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(video, 0, 0, frameWidth, frameHeight);
-          frameBase64 = canvas.toDataURL('image/jpeg', 0.85);
+        if (!ctx) {
+          setVerificationError('Unable to capture frame from video viewport.');
+          return;
         }
+        ctx.drawImage(video, 0, 0, frameWidth, frameHeight);
+        frameBase64 = canvas.toDataURL('image/jpeg', 0.85);
       }
 
       // 1. Submit live face capture to authoritative backend (POST /api/v1/verification/sessions/:id/face)
@@ -543,27 +680,78 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
         <div className="lg:col-span-7 space-y-4">
           <div className="p-4 rounded-xl bg-white border border-[#E2E8F0] shadow-xs space-y-3">
             {/* Camera Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-bold text-[#172554] uppercase tracking-wider flex items-center gap-2">
-                <Video className="w-3.5 h-3.5 text-[#2563EB]" />
-                <span>Camera Viewport</span>
-                {videoDimensions && cameraReady && (
-                  <span className="text-[10px] font-mono text-[#64748B] font-normal hidden sm:inline">
-                    ({videoDimensions.width}×{videoDimensions.height})
-                  </span>
-                )}
-              </span>
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[#172554] uppercase tracking-wider flex items-center gap-2">
+                  <Video className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+                  <span>Camera Viewport</span>
+                  {videoDimensions && cameraReady && (
+                    <span className="text-[10px] font-mono text-[#64748B] font-normal hidden sm:inline">
+                      ({videoDimensions.width}×{videoDimensions.height})
+                    </span>
+                  )}
+                </span>
 
-              {/* Camera Controls & Status Badge */}
-              <div className="flex items-center gap-2">
+                {/* Mobile Badge Position */}
+                <span
+                  className={`sm:hidden text-[11px] font-semibold px-2.5 py-0.5 rounded-md border inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                    cameraReady && cameraActive && !useSyntheticFeed
+                      ? 'bg-green-50 border-green-200 text-[#16A34A]'
+                      : useSyntheticFeed
+                      ? 'bg-amber-50 border-amber-200 text-[#D97706]'
+                      : cameraPermission === 'REQUESTING'
+                      ? 'bg-[#EFF6FF] border-blue-200 text-[#2563EB]'
+                      : cameraPermission === 'DENIED' || cameraPermission === 'INSECURE_CONTEXT'
+                      ? 'bg-red-50 border-red-200 text-[#DC2626]'
+                      : cameraPermission === 'NO_HARDWARE'
+                      ? 'bg-amber-50 border-amber-200 text-[#D97706]'
+                      : 'bg-[#F8FAFC] border-[#E2E8F0] text-[#64748B]'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      cameraReady && cameraActive && !useSyntheticFeed
+                        ? 'bg-[#16A34A] animate-pulse'
+                        : useSyntheticFeed
+                        ? 'bg-[#D97706] animate-pulse'
+                        : cameraPermission === 'REQUESTING'
+                        ? 'bg-[#2563EB] animate-ping'
+                        : cameraPermission === 'DENIED' || cameraPermission === 'INSECURE_CONTEXT'
+                        ? 'bg-[#DC2626]'
+                        : cameraPermission === 'NO_HARDWARE'
+                        ? 'bg-[#D97706]'
+                        : 'bg-slate-400'
+                    }`}
+                  />
+                  <span>
+                    {cameraReady && cameraActive && !useSyntheticFeed
+                      ? 'Camera Ready'
+                      : useSyntheticFeed
+                      ? 'Simulation Feed'
+                      : cameraPermission === 'REQUESTING'
+                      ? 'Requesting...'
+                      : cameraPermission === 'DENIED'
+                      ? 'Permission Denied'
+                      : cameraPermission === 'NO_HARDWARE'
+                      ? 'No Camera'
+                      : cameraPermission === 'INSECURE_CONTEXT'
+                      ? 'Insecure Context'
+                      : 'Permission Required'}
+                  </span>
+                </span>
+              </div>
+
+              {/* Camera Controls & Desktop Status Badge */}
+              <div className="flex items-center justify-between sm:justify-end gap-2">
                 {/* Camera switcher if multiple video devices available */}
                 {availableDevices.length > 1 && (
                   <select
                     value={selectedDeviceId}
                     onChange={(e) => handleSelectDevice(e.target.value)}
-                    className="max-w-[140px] sm:max-w-[200px] truncate text-[11px] font-mono bg-white border border-[#E2E8F0] rounded-md px-2 py-1 text-[#172554] focus:outline-none focus:border-[#2563EB]"
+                    className="flex-1 sm:flex-initial min-w-0 sm:max-w-[200px] truncate text-[11px] font-mono bg-white border border-[#E2E8F0] rounded-md px-2 py-1.5 sm:py-1 text-[#172554] focus:outline-none focus:border-[#2563EB]"
                     title="Select Camera Input"
                   >
+                    <option value="">Auto ({facingMode === 'user' ? 'Front' : 'Rear'} Camera)</option>
                     {availableDevices.map((dev, idx) => (
                       <option key={dev.deviceId || idx} value={dev.deviceId}>
                         {dev.label || `Camera ${idx + 1}`}
@@ -576,17 +764,19 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
                 <button
                   type="button"
                   onClick={handleToggleFacingMode}
-                  className="p-1.5 rounded-md bg-[#F8FAFC] hover:bg-[#EFF6FF] text-[#64748B] hover:text-[#2563EB] border border-[#E2E8F0] transition-colors cursor-pointer"
+                  className="p-1.5 rounded-md bg-[#F8FAFC] hover:bg-[#EFF6FF] text-[#64748B] hover:text-[#2563EB] border border-[#E2E8F0] transition-colors cursor-pointer shrink-0"
                   title={`Switch to ${facingMode === 'user' ? 'rear' : 'front'} camera`}
                 >
                   <SwitchCamera className="w-3.5 h-3.5" />
                 </button>
 
-                {/* Section 9 Status 1, 2, 3, 4: Camera Permission Status Badge */}
+                {/* Desktop Badge */}
                 <span
-                  className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-md border inline-flex items-center gap-1.5 ${
-                    cameraReady
+                  className={`hidden sm:inline-flex text-[11px] font-semibold px-2.5 py-0.5 rounded-md border items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                    cameraReady && cameraActive && !useSyntheticFeed
                       ? 'bg-green-50 border-green-200 text-[#16A34A]'
+                      : useSyntheticFeed
+                      ? 'bg-amber-50 border-amber-200 text-[#D97706]'
                       : cameraPermission === 'REQUESTING'
                       ? 'bg-[#EFF6FF] border-blue-200 text-[#2563EB]'
                       : cameraPermission === 'DENIED' || cameraPermission === 'INSECURE_CONTEXT'
@@ -597,12 +787,14 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
                   }`}
                 >
                   <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      cameraReady
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      cameraReady && cameraActive && !useSyntheticFeed
                         ? 'bg-[#16A34A] animate-pulse'
+                        : useSyntheticFeed
+                        ? 'bg-[#D97706] animate-pulse'
                         : cameraPermission === 'REQUESTING'
                         ? 'bg-[#2563EB] animate-ping'
-                        : cameraPermission === 'DENIED'
+                        : cameraPermission === 'DENIED' || cameraPermission === 'INSECURE_CONTEXT'
                         ? 'bg-[#DC2626]'
                         : cameraPermission === 'NO_HARDWARE'
                         ? 'bg-[#D97706]'
@@ -610,8 +802,10 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
                     }`}
                   />
                   <span>
-                    {cameraReady
+                    {cameraReady && cameraActive && !useSyntheticFeed
                       ? 'Camera Ready'
+                      : useSyntheticFeed
+                      ? 'Simulation Feed Active'
                       : cameraPermission === 'REQUESTING'
                       ? 'Requesting Camera...'
                       : cameraPermission === 'DENIED'
@@ -627,60 +821,70 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
             </div>
 
             {/* Video Box Viewport (Video element is PERMANENTLY mounted in DOM to prevent null ref) */}
-            <div className="relative aspect-4/3 w-full bg-[#F8FAFC] rounded-xl overflow-hidden border border-[#E2E8F0] flex items-center justify-center">
+            <div className="relative aspect-4/3 min-h-[240px] w-full bg-[#F8FAFC] rounded-xl overflow-hidden border border-[#E2E8F0] flex items-center justify-center">
               {/* Permanent Video Element: Visible when active, hidden when stopped */}
               <video
                 ref={videoRef}
                 autoPlay
                 playsInline
                 muted
-                className={`w-full h-full object-cover ${facingMode === 'user' ? 'scale-x-[-1]' : ''} transition-opacity duration-300 ${
-                  cameraActive && !useSyntheticFeed ? 'opacity-100 block' : 'opacity-0 absolute inset-0 pointer-events-none'
+                className={`absolute inset-0 w-full h-full object-cover ${facingMode === 'user' ? 'scale-x-[-1]' : ''} transition-opacity duration-300 ${
+                  cameraActive && !useSyntheticFeed ? 'opacity-100 z-0' : 'opacity-0 pointer-events-none'
                 }`}
               />
 
               {/* Fallback View 1: Synthetic Sensor Feed */}
               {useSyntheticFeed && (
-                <div className="flex flex-col items-center justify-center p-6 text-center space-y-3 z-5">
-                  <div className="w-24 h-24 rounded-full border-2 border-dashed border-[#2563EB]/60 flex items-center justify-center bg-[#EFF6FF]">
-                    <ScanFace className="w-12 h-12 text-[#2563EB] animate-pulse" />
+                <div className="flex flex-col items-center justify-center p-5 text-center space-y-2.5 z-10 max-w-xs">
+                  <div className="w-20 h-20 rounded-full border-2 border-dashed border-[#2563EB]/60 flex items-center justify-center bg-[#EFF6FF]">
+                    <ScanFace className="w-10 h-10 text-[#2563EB] animate-pulse" />
                   </div>
-                  <div>
+                  <div className="space-y-1">
                     <span className="text-xs font-semibold text-[#172554] block">
                       Synthetic Simulation Camera Feed Active
                     </span>
-                    <span className="text-[11px] text-[#64748B] block font-mono mt-0.5">
-                      Counter Terminal: {branch.name}
+                    <span className="text-[11px] text-[#64748B] block font-mono break-words">
+                      Terminal: {branch.name}
                     </span>
-                    <span className="text-[10px] text-[#64748B] block font-mono mt-0.5">
-                      Subject Claim: {claimReference || 'Direct Biometric Search'}
+                    <span className="text-[10px] text-[#64748B] block font-mono break-words">
+                      Claim: {claimReference || 'Direct Biometric Search'}
                     </span>
                   </div>
                 </div>
               )}
 
-              {/* Fallback View 2: Standby Prompt when Camera Inactive */}
-              {!cameraActive && !useSyntheticFeed && (
-                <div className="flex flex-col items-center justify-center p-6 text-center space-y-3 max-w-sm z-5">
+              {/* Fallback View 2: Standby / Loading Prompt when Camera Inactive */}
+              {!cameraReady && !useSyntheticFeed && (
+                <div className="flex flex-col items-center justify-center p-6 text-center space-y-3 max-w-sm z-10 bg-[#F8FAFC]/90">
                   <div className="w-16 h-16 rounded-full bg-[#EFF6FF] border border-blue-200 flex items-center justify-center text-[#2563EB]">
-                    <Video className="w-8 h-8" />
+                    {cameraPermission === 'REQUESTING' ? (
+                      <RefreshCw className="w-8 h-8 animate-spin" />
+                    ) : (
+                      <Video className="w-8 h-8" />
+                    )}
                   </div>
                   <div>
                     <span className="text-xs font-semibold text-[#172554] block">
-                      Camera Stream Inactive
+                      {cameraPermission === 'REQUESTING' ? 'Initializing Physical Camera...' : 'Camera Stream Inactive'}
                     </span>
                     <p className="text-[11px] text-[#64748B] mt-1 leading-relaxed">
-                      Click <strong className="text-[#2563EB]">“Start Camera”</strong> below to request camera permission and initialize live preview.
+                      {cameraPermission === 'REQUESTING' ? (
+                        'Accept the browser camera permission prompt to begin live facial preview.'
+                      ) : (
+                        <>
+                          Click <strong className="text-[#2563EB]">“Start Camera”</strong> below to request camera permission and initialize live preview.
+                        </>
+                      )}
                     </p>
                   </div>
                 </div>
               )}
 
-              {/* Facial Alignment Guide Reticle Overlay (Rendered ON TOP of live video feed) */}
-              {(cameraActive || useSyntheticFeed) && (
-                <div className="absolute inset-0 pointer-events-none flex items-center justify-center p-6 z-10">
+              {/* Facial Alignment Guide Reticle Overlay (Rendered ONLY over active live video feed) */}
+              {cameraActive && cameraReady && !useSyntheticFeed && (
+                <div className="absolute inset-0 pointer-events-none flex items-center justify-center p-3 sm:p-6 z-10">
                   {/* Outer Frame with Crosshairs */}
-                  <div className="relative w-full h-full max-w-[280px] max-h-[320px] border-2 border-dashed border-[#2563EB]/75 rounded-3xl flex flex-col justify-between p-3 bg-blue-500/5">
+                  <div className="relative w-full h-full max-w-[260px] max-h-[300px] border-2 border-dashed border-[#2563EB]/80 rounded-3xl flex flex-col justify-between p-2.5 sm:p-3 bg-blue-500/5">
                     {/* Corner Guides */}
                     <div className="absolute -top-1 -left-1 w-4 h-4 border-t-2 border-l-2 border-[#2563EB]" />
                     <div className="absolute -top-1 -right-1 w-4 h-4 border-t-2 border-r-2 border-[#2563EB]" />
@@ -688,23 +892,23 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
                     <div className="absolute -bottom-1 -right-1 w-4 h-4 border-b-2 border-r-2 border-[#2563EB]" />
 
                     {/* Header Overlay Label */}
-                    <div className="flex justify-between items-center text-[9px] font-mono font-semibold text-[#2563EB] bg-white/90 border border-blue-200 px-2 py-0.5 rounded shadow-2xs">
-                      <span>FACIAL_ALIGNMENT_GUIDE</span>
-                      <span>ISO_19794_5</span>
+                    <div className="flex justify-between items-center gap-1 text-[8px] sm:text-[9px] font-mono font-semibold text-[#2563EB] bg-white/90 border border-blue-200 px-1.5 sm:px-2 py-0.5 rounded shadow-2xs">
+                      <span className="truncate">FACIAL_ALIGNMENT</span>
+                      <span className="shrink-0">ISO_19794_5</span>
                     </div>
 
                     {/* Eye Level Guide Line */}
                     <div className="w-full flex items-center justify-center my-auto">
-                      <div className="w-3/4 border-b border-[#2563EB]/40 flex justify-between text-[8px] font-mono font-semibold text-[#2563EB]/80 pb-0.5">
+                      <div className="w-3/4 border-b border-[#2563EB]/50 flex justify-between text-[8px] font-mono font-semibold text-[#2563EB]/90 pb-0.5">
                         <span>EYE_LEVEL</span>
                         <span>HORIZON</span>
                       </div>
                     </div>
 
                     {/* Footer Overlay Label */}
-                    <div className="flex justify-between items-center text-[9px] font-mono font-semibold text-[#2563EB] bg-white/90 border border-blue-200 px-2 py-0.5 rounded shadow-2xs">
-                      <span>PAD_SENSORS_ARMED</span>
-                      <span>LIVE_PREVIEW</span>
+                    <div className="flex justify-between items-center gap-1 text-[8px] sm:text-[9px] font-mono font-semibold text-[#2563EB] bg-white/90 border border-blue-200 px-1.5 sm:px-2 py-0.5 rounded shadow-2xs">
+                      <span className="truncate">PAD_ARMED</span>
+                      <span className="shrink-0">LIVE_PREVIEW</span>
                     </div>
                   </div>
                 </div>
@@ -742,7 +946,7 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
                 <div className="space-y-1">
                   <p className="font-semibold">{cameraError}</p>
                   {(cameraPermission === 'DENIED' || cameraPermission === 'NO_HARDWARE') && (
-                    <div className="flex items-center gap-3 pt-1">
+                    <div className="flex flex-wrap items-center gap-3 pt-1">
                       <button
                         type="button"
                         onClick={() => handleStartCamera()}
@@ -753,9 +957,9 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          stopCamera();
+                          stopCamera(true);
+                          setCameraError(null);
                           setUseSyntheticFeed(true);
-                          setCameraPermission('GRANTED');
                         }}
                         className="text-[11px] underline text-[#D97706] hover:text-amber-700 font-medium cursor-pointer"
                       >
@@ -770,26 +974,26 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
             {/* Primary Action Controls: Start Camera, Start Face Verification, Stop, Retry */}
             <div className="space-y-2 pt-1">
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                {/* 1. "Start Camera" Button */}
+                {/* 1. "Start Camera" / "Stop Camera" Button */}
                 {!cameraActive && !useSyntheticFeed ? (
                   <button
                     type="button"
                     onClick={() => handleStartCamera()}
-                    disabled={loading || capturing}
-                    className="min-h-[44px] sm:flex-1 py-2.5 px-4 rounded-lg bg-[#EFF6FF] hover:bg-blue-100 text-[#2563EB] font-semibold text-xs flex items-center justify-center gap-2 transition-colors border border-blue-200 cursor-pointer"
+                    disabled={loading || capturing || cameraPermission === 'REQUESTING'}
+                    className="min-h-[44px] sm:flex-1 py-2.5 px-4 rounded-lg bg-[#EFF6FF] hover:bg-blue-100 disabled:opacity-60 text-[#2563EB] font-semibold text-xs flex items-center justify-center gap-2 transition-colors border border-blue-200 cursor-pointer"
                   >
                     <Video className="w-4 h-4 text-[#2563EB]" />
-                    <span>Start Camera</span>
+                    <span>{cameraPermission === 'REQUESTING' ? 'Requesting Camera...' : 'Start Camera'}</span>
                   </button>
                 ) : (
                   <button
                     type="button"
-                    onClick={stopCamera}
+                    onClick={() => stopCamera(false)}
                     disabled={capturing}
                     className="min-h-[44px] py-2.5 px-3.5 rounded-lg bg-white hover:bg-red-50 text-[#DC2626] font-medium text-xs flex items-center justify-center gap-1.5 transition-colors border border-red-200 cursor-pointer"
                   >
                     <Power className="w-3.5 h-3.5 text-[#DC2626]" />
-                    <span>Stop Camera</span>
+                    <span>{useSyntheticFeed ? 'Stop Simulation Feed' : 'Stop Camera'}</span>
                   </button>
                 )}
 
@@ -800,7 +1004,7 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
                   disabled={
                     capturing ||
                     loading ||
-                    (!cameraActive && !useSyntheticFeed) ||
+                    (!cameraReady && !useSyntheticFeed) ||
                     overallResult === 'VERIFIED'
                   }
                   className="min-h-[44px] sm:flex-2 py-2.5 px-4 rounded-lg bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-semibold text-xs flex items-center justify-center gap-2 transition-colors shadow-xs cursor-pointer disabled:cursor-not-allowed"
@@ -835,8 +1039,8 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
                 <span>
                   Sensor Stream:{' '}
                   <strong className="text-[#172554]">
-                    {cameraActive
-                      ? 'Live Hardware Webcam'
+                    {cameraActive && cameraReady && !useSyntheticFeed
+                      ? 'Live Hardware Camera'
                       : useSyntheticFeed
                       ? 'Simulation Feed'
                       : 'Inactive'}
@@ -847,10 +1051,11 @@ export const Step2CombinedVerification: React.FC<Step2Props> = ({
                   onClick={() => {
                     if (useSyntheticFeed) {
                       setUseSyntheticFeed(false);
+                      handleStartCamera();
                     } else {
-                      stopCamera();
+                      stopCamera(true);
+                      setCameraError(null);
                       setUseSyntheticFeed(true);
-                      setCameraPermission('GRANTED');
                     }
                   }}
                   className="text-[#2563EB] hover:text-blue-700 underline font-medium cursor-pointer"
