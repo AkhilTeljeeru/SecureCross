@@ -12,6 +12,9 @@ import {
   BankDocument,
   IntegrationApprovalStatus,
   BankApplicationReview,
+  WithdrawalApplication,
+  WithdrawalApplicationDecision,
+  BranchNotification,
 } from './types';
 
 const BASE_URL = '/api/v1';
@@ -68,7 +71,13 @@ export const api = {
       body: JSON.stringify({ username, role }),
     }),
 
-  getCurrentOperator: () => request<{ operator: Operator; branch: Branch }>('/auth/me'),
+  getCurrentOperator: () => request<{ operator: Operator; branch: Branch | null }>('/auth/me'),
+
+  switchBranchTerminal: (branchId: string) =>
+    request<{ operator: Operator; branch: Branch | null }>('/auth/switch-branch', {
+      method: 'POST',
+      body: JSON.stringify({ branch_id: branchId }),
+    }),
 
   logout: () => request<{ message: string }>('/auth/logout', { method: 'POST' }),
 
@@ -175,12 +184,83 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  // Withdrawal Applications & Home Branch Approval Workflow
+  submitWithdrawalApplication: (payload: {
+    verification_session_id: string;
+    customer_id: string;
+    visiting_branch_id: string;
+    amount: number;
+    operator_notes?: string;
+  }) =>
+    request<WithdrawalApplication>('/withdrawal-applications', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getWithdrawalApplications: (filters: { status?: string; branch_id?: string; search?: string } = {}) => {
+    const params = new URLSearchParams();
+    if (filters.status && filters.status !== 'ALL') params.set('status', filters.status);
+    if (filters.branch_id && filters.branch_id !== 'ALL') params.set('branch_id', filters.branch_id);
+    if (filters.search) params.set('search', filters.search);
+    return request<{ applications: WithdrawalApplication[] }>(`/withdrawal-applications?${params.toString()}`);
+  },
+
+  getWithdrawalApplication: (id: string) =>
+    request<WithdrawalApplication>(`/withdrawal-applications/${id}`),
+
+  getHomeBranchApplications: (filters: { status?: string; home_branch_id?: string; search?: string } = {}) => {
+    const params = new URLSearchParams();
+    if (filters.status && filters.status !== 'ALL') params.set('status', filters.status);
+    if (filters.home_branch_id && filters.home_branch_id !== 'ALL') params.set('home_branch_id', filters.home_branch_id);
+    if (filters.search) params.set('search', filters.search);
+    return request<{ applications: WithdrawalApplication[] }>(`/home-branch/applications?${params.toString()}`);
+  },
+
+  approveHomeBranchApplication: (id: string, payload: { notes?: string; reason_code?: string } = {}) =>
+    request<{ application: WithdrawalApplication; decision: WithdrawalApplicationDecision }>(
+      `/home-branch/applications/${id}/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  rejectHomeBranchApplication: (id: string, payload: { notes?: string; reason_code?: string } = {}) =>
+    request<{ application: WithdrawalApplication; decision: WithdrawalApplicationDecision }>(
+      `/home-branch/applications/${id}/reject`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  // Branch Notifications
+  getNotifications: () =>
+    request<{
+      notifications: BranchNotification[];
+      unread_count: number;
+      home_branch_unread_count: number;
+      visiting_branch_unread_count: number;
+      pending_home_branch_applications_count: number;
+    }>('/notifications'),
+
+  markNotificationRead: (id: string) =>
+    request<BranchNotification>(`/notifications/${id}/read`, {
+      method: 'POST',
+    }),
+
+  markAllNotificationsRead: () =>
+    request<{ marked_read: number }>('/notifications/read-all', {
+      method: 'POST',
+    }),
+
   // Withdrawals
   createWithdrawal: (payload: {
     customer_id: string;
     branch_id: string;
     amount: number;
     verification_session_id?: string;
+    application_id?: string;
   }) =>
     request<Transaction>('/withdrawals', {
       method: 'POST',

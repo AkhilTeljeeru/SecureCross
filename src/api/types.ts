@@ -95,6 +95,113 @@ export interface VerificationSession {
   expires_at: string;
 }
 
+export type WithdrawalApplicationStatus =
+  | 'PENDING_HOME_BRANCH_APPROVAL'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'COMPLETED'
+  | 'EXPIRED';
+
+export interface WithdrawalApplicationDecision {
+  id: string;
+  application_id: string;
+  previous_status: WithdrawalApplicationStatus;
+  new_status: WithdrawalApplicationStatus;
+  reviewer_id: string;
+  reviewer_name: string;
+  reviewer_role: string;
+  reviewer_branch_id: string;
+  notes?: string;
+  reason_code?: string;
+  created_at: string;
+}
+
+export interface WithdrawalApplication {
+  id: string;
+  application_reference: string;
+  customer_id: string;
+  customer_name: string;
+  customer_reference: string;
+  synthetic_pan: string;
+  home_bank_id?: string;
+  home_bank_name: string;
+  home_branch_id: string;
+  home_branch_name: string;
+  home_branch_code: string;
+  visiting_bank_id?: string;
+  visiting_bank_name: string;
+  visiting_branch_id: string;
+  visiting_branch_name: string;
+  visiting_branch_code: string;
+  submitted_by_operator_id: string;
+  submitted_by_operator_name: string;
+  submitted_by_role: string;
+  verification_session_id: string;
+  amount: number;
+  currency: 'INR';
+  biometric_summary: {
+    face_status: string;
+    face_confidence: number;
+    liveness_status: string;
+    liveness_score: number;
+    secondary_modality: string;
+    secondary_status: string;
+    secondary_confidence: number;
+    overall_result: string;
+    is_simulated: boolean;
+  };
+  account_snapshot: {
+    account_status: string;
+    available_balance: number;
+    daily_limit: number;
+    remaining_daily_allowance: number;
+  };
+  operator_notes?: string;
+  status: WithdrawalApplicationStatus;
+  reviewed_by_operator_id?: string;
+  reviewed_by_operator_name?: string;
+  reviewed_by_role?: string;
+  decision_notes?: string;
+  rejection_reason_code?: string;
+  decided_at?: string;
+  transaction_id?: string;
+  transaction_reference?: string;
+  completed_at?: string;
+  decisions: WithdrawalApplicationDecision[];
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
+}
+
+export interface BranchNotification {
+  id: string;
+  target_scope: 'HOME_BRANCH' | 'VISITING_BRANCH' | 'PLATFORM';
+  target_branch_id: string;
+  target_bank_id?: string;
+  event_type:
+    | 'WITHDRAWAL_APPLICATION_SUBMITTED'
+    | 'WITHDRAWAL_APPLICATION_APPROVED'
+    | 'WITHDRAWAL_APPLICATION_REJECTED'
+    | 'WITHDRAWAL_DISPENSED';
+  title: string;
+  message: string;
+  application_id: string;
+  application_reference: string;
+  transaction_id?: string;
+  customer_id: string;
+  customer_name: string;
+  amount: number;
+  visiting_branch_id: string;
+  visiting_branch_name: string;
+  home_branch_id: string;
+  home_branch_name: string;
+  status: 'UNREAD' | 'READ';
+  priority: 'HIGH' | 'NORMAL';
+  created_at: string;
+  read_at?: string;
+  read_by_operator_id?: string;
+}
+
 export interface Transaction {
   id: string;
   transaction_reference: string;
@@ -102,6 +209,8 @@ export interface Transaction {
   branch_id: string;
   operator_id: string;
   verification_session_id: string;
+  application_id?: string;
+  application_reference?: string;
   session_id?: string;
   amount: number;
   status: 'CREATED' | 'AUTHORIZED' | 'REDEEMED' | 'REJECTED' | 'EXPIRED' | 'CANCELLED';

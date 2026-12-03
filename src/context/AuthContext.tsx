@@ -1,6 +1,8 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { Operator, Branch } from '../api/types';
 import { api } from '../api/client';
+
+export type SwitchableRoleKey = 'OPERATOR' | 'MANAGER' | 'HOME_MANAGER' | 'AUDITOR';
 
 interface AuthContextType {
   operator: Operator | null;
@@ -8,7 +10,9 @@ interface AuthContextType {
   loading: boolean;
   login: (username: string, role?: string) => Promise<void>;
   logout: () => Promise<void>;
-  switchRole: (role: 'OPERATOR' | 'MANAGER' | 'AUDITOR') => Promise<void>;
+  refreshOperator: () => Promise<void>;
+  switchRole: (role: SwitchableRoleKey) => Promise<void>;
+  switchBranch: (branchId: string) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -17,6 +21,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [operator, setOperator] = useState<Operator | null>(null);
   const [branch, setBranch] = useState<Branch | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+
+  const refreshOperator = useCallback(async () => {
+    try {
+      const res = await api.getCurrentOperator();
+      setOperator(res.operator);
+      setBranch(res.branch);
+      localStorage.setItem('sc_operator_id', res.operator.id);
+    } catch (e) {
+      console.error('Failed to refresh operator state', e);
+    }
+  }, []);
 
   useEffect(() => {
     const init = async () => {
@@ -72,17 +87,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const switchRole = async (role: 'OPERATOR' | 'MANAGER' | 'AUDITOR') => {
-    const roleUsernames: Record<string, string> = {
-      OPERATOR: 'delhi_teller_1',
-      MANAGER: 'delhi_manager',
-      AUDITOR: 'security_auditor',
+  const switchRole = async (role: SwitchableRoleKey) => {
+    const roleUsernames: Record<SwitchableRoleKey, { username: string; apiRole: string }> = {
+      OPERATOR: { username: 'delhi_teller_1', apiRole: 'OPERATOR' },
+      MANAGER: { username: 'delhi_manager', apiRole: 'MANAGER' },
+      HOME_MANAGER: { username: 'mumbai_home_manager', apiRole: 'MANAGER' },
+      AUDITOR: { username: 'security_auditor', apiRole: 'AUDITOR' },
     };
-    await login(roleUsernames[role] || 'delhi_teller_1', role);
+    const target = roleUsernames[role] || roleUsernames.OPERATOR;
+    await login(target.username, target.apiRole);
+  };
+
+  const switchBranch = async (branchId: string) => {
+    const res = await api.switchBranchTerminal(branchId);
+    setOperator(res.operator);
+    setBranch(res.branch);
   };
 
   return (
-    <AuthContext.Provider value={{ operator, branch, loading, login, logout, switchRole }}>
+    <AuthContext.Provider
+      value={{ operator, branch, loading, login, logout, refreshOperator, switchRole, switchBranch }}
+    >
       {children}
     </AuthContext.Provider>
   );

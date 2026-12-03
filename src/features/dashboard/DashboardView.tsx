@@ -1,7 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { api } from '../../api/client';
-import { Transaction, AuditEvent, Bank, Branch } from '../../api/types';
+import {
+  Transaction,
+  AuditEvent,
+  Bank,
+  Branch,
+  WithdrawalApplication,
+} from '../../api/types';
 import { useAuth } from '../../context/AuthContext';
+import { useNotifications } from '../../context/NotificationsContext';
 import {
   ArrowUpRight,
   ShieldCheck,
@@ -9,6 +16,8 @@ import {
   XCircle,
   Building,
   Building2,
+  Landmark,
+  Bell,
   Clock,
   ChevronRight,
   Lock,
@@ -16,6 +25,8 @@ import {
 
 interface DashboardViewProps {
   onStartWithdrawal: () => void;
+  onViewHomeBranch: () => void;
+  onResumeApplication?: (app: WithdrawalApplication) => void;
   onViewTransactions: () => void;
   onViewAudit: () => void;
   onViewBanks: () => void;
@@ -24,41 +35,59 @@ interface DashboardViewProps {
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
   onStartWithdrawal,
+  onViewHomeBranch,
+  onResumeApplication,
   onViewTransactions,
   onViewAudit,
   onViewBanks,
 }) => {
   const { operator, branch } = useAuth();
+  const { notifications, unreadCount, pendingHomeBranchCount, lastEvent } = useNotifications();
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [applications, setApplications] = useState<WithdrawalApplication[]>([]);
   const [banks, setBanks] = useState<Bank[]>([]);
   const [branches, setBranches] = useState<Branch[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
 
-  useEffect(() => {
-    loadDashboardData();
-  }, []);
-
-  const loadDashboardData = async () => {
+  const loadDashboardData = useCallback(async () => {
     try {
       setLoading(true);
-      const [txRes, audRes, banksRes, branchesRes] = await Promise.all([
+      const [txRes, audRes, banksRes, branchesRes, appsRes] = await Promise.all([
         api.getWithdrawals(),
         api.getAuditEvents({ limit: '10' } as any),
         api.getBanks(),
         api.getBranches(),
+        api.getWithdrawalApplications(),
       ]);
       setTransactions(txRes.transactions);
       setAuditEvents(audRes.events);
       setBanks(banksRes.banks);
       setBranches(branchesRes.branches);
+      setApplications(appsRes.applications || []);
     } catch (e) {
       console.error('Failed to load dashboard statistics', e);
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    void loadDashboardData();
+  }, [loadDashboardData]);
+
+  useEffect(() => {
+    if (
+      lastEvent &&
+      (lastEvent.type === 'withdrawal_application:submitted' ||
+        lastEvent.type === 'withdrawal_application:decided' ||
+        lastEvent.type === 'transaction:updated' ||
+        lastEvent.type === 'init_sync')
+    ) {
+      void loadDashboardData();
+    }
+  }, [lastEvent, loadDashboardData]);
 
   const totalRequests = transactions.length;
   const successfulTx = transactions.filter((t) => t.status === 'REDEEMED');
@@ -298,6 +327,86 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <ChevronRight className="w-4 h-4" />
               </button>
             </div>
+          </div>
+
+          {/* Home Branch Approvals & Real-Time Alerts Summary Card */}
+          <div className="p-4 sm:p-5 rounded-xl bg-white border border-[#E2E8F0] shadow-xs space-y-3 text-xs">
+            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2.5">
+              <span className="text-xs font-bold text-[#172554] uppercase tracking-wider flex items-center gap-1.5">
+                <Landmark className="w-3.5 h-3.5 text-[#2563EB]" />
+                <span>Home Branch Approvals</span>
+              </span>
+              <div className="flex items-center gap-1.5">
+                {pendingHomeBranchCount > 0 && (
+                  <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[#D97706]">
+                    {pendingHomeBranchCount} PENDING
+                  </span>
+                )}
+                {unreadCount > 0 && (
+                  <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-blue-200 text-[#2563EB] flex items-center gap-1">
+                    <Bell className="w-3 h-3" />
+                    {unreadCount}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {applications.length === 0 && notifications.length === 0 ? (
+              <p className="text-[11px] text-[#64748B] leading-relaxed">
+                No cross-branch withdrawal applications or branch alerts yet. Submitted requests route here in real time.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {applications.slice(0, 3).map((app) => (
+                  <div
+                    key={app.id}
+                    className="p-2.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-bold text-[#172554] block truncate">
+                        {app.application_reference} · {app.customer_name}
+                      </span>
+                      <span className="text-[11px] text-[#64748B] block truncate">
+                        ₹{app.amount.toLocaleString('en-IN')} · {app.home_branch_name}
+                      </span>
+                    </div>
+                    <div className="shrink-0 flex items-center gap-1.5">
+                      <span
+                        className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${
+                          app.status === 'APPROVED'
+                            ? 'bg-green-50 border-green-200 text-[#16A34A]'
+                            : app.status === 'REJECTED'
+                            ? 'bg-red-50 border-red-200 text-[#DC2626]'
+                            : app.status === 'COMPLETED'
+                            ? 'bg-[#EFF6FF] border-blue-200 text-[#2563EB]'
+                            : 'bg-amber-50 border-amber-200 text-[#D97706]'
+                        }`}
+                      >
+                        {app.status === 'PENDING_HOME_BRANCH_APPROVAL' ? 'PENDING' : app.status}
+                      </span>
+                      {app.status === 'APPROVED' && onResumeApplication && (
+                        <button
+                          type="button"
+                          onClick={() => onResumeApplication(app)}
+                          className="text-[11px] font-semibold text-[#2563EB] hover:underline cursor-pointer"
+                        >
+                          Resume →
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={onViewHomeBranch}
+              className="w-full min-h-[40px] py-2 px-3 rounded-lg bg-[#F8FAFC] hover:bg-[#EFF6FF] text-[#2563EB] font-semibold text-xs flex items-center justify-between transition-colors border border-[#E2E8F0] hover:border-blue-200 cursor-pointer"
+            >
+              <span>Open Home Branch Dashboard</span>
+              <ChevronRight className="w-4 h-4" />
+            </button>
           </div>
 
           {/* Security Architecture Invariants Card */}

@@ -108,6 +108,7 @@ class Transaction(Base):
     branch_id = Column(String(64), ForeignKey("branches.id"), nullable=False)
     operator_id = Column(String(64), ForeignKey("operators.id"), nullable=False)
     verification_session_id = Column(String(64), ForeignKey("verification_sessions.id"), nullable=False)
+    application_id = Column(String(64), ForeignKey("withdrawal_applications.id"), nullable=True, index=True)
     amount = Column(Numeric(14, 2), nullable=False)
     status = Column(String(32), nullable=False)
     rejection_reason = Column(String(255), nullable=True)
@@ -120,6 +121,7 @@ class Transaction(Base):
     customer = relationship("Customer", back_populates="transactions")
     operator = relationship("Operator", back_populates="transactions")
     authorization_token = relationship("AuthorizationToken", uselist=False, back_populates="transaction")
+    withdrawal_application = relationship("WithdrawalApplication", foreign_keys=[application_id])
 
     __table_args__ = (
         CheckConstraint("amount > 0 AND amount <= 50000", name="chk_transaction_amount_limit"),
@@ -272,3 +274,103 @@ class BankApplicationReview(Base):
     review_notes = Column(String(1024), nullable=True)
     reason_code = Column(String(64), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utc_now)
+
+
+class WithdrawalApplication(Base):
+    __tablename__ = "withdrawal_applications"
+
+    id = Column(String(64), primary_key=True)
+    application_reference = Column(String(64), unique=True, nullable=False, index=True)
+    customer_id = Column(String(64), ForeignKey("customers.id"), nullable=False)
+    customer_name = Column(String(255), nullable=False)
+    customer_reference = Column(String(64), nullable=False)
+    synthetic_pan = Column(String(32), nullable=False)
+    home_bank_id = Column(String(64), nullable=True)
+    home_bank_name = Column(String(255), nullable=False)
+    home_branch_id = Column(String(64), nullable=False, index=True)
+    home_branch_name = Column(String(255), nullable=False)
+    home_branch_code = Column(String(64), nullable=False)
+    visiting_bank_id = Column(String(64), nullable=True)
+    visiting_bank_name = Column(String(255), nullable=False)
+    visiting_branch_id = Column(String(64), ForeignKey("branches.id"), nullable=False, index=True)
+    visiting_branch_name = Column(String(255), nullable=False)
+    visiting_branch_code = Column(String(64), nullable=False)
+    submitted_by_operator_id = Column(String(64), ForeignKey("operators.id"), nullable=False)
+    submitted_by_operator_name = Column(String(255), nullable=False)
+    submitted_by_role = Column(String(32), nullable=False)
+    verification_session_id = Column(String(64), ForeignKey("verification_sessions.id"), nullable=False)
+    amount = Column(Numeric(14, 2), nullable=False)
+    currency = Column(String(16), nullable=False, default="INR")
+    biometric_summary = Column(JSON, nullable=False)
+    account_snapshot = Column(JSON, nullable=False)
+    operator_notes = Column(String(1024), nullable=True)
+    status = Column(String(48), nullable=False, default="PENDING_HOME_BRANCH_APPROVAL", index=True)
+    reviewed_by_operator_id = Column(String(64), nullable=True)
+    reviewed_by_operator_name = Column(String(255), nullable=True)
+    reviewed_by_role = Column(String(32), nullable=True)
+    decision_notes = Column(String(1024), nullable=True)
+    rejection_reason_code = Column(String(64), nullable=True)
+    decided_at = Column(DateTime(timezone=True), nullable=True)
+    transaction_id = Column(String(64), nullable=True)
+    transaction_reference = Column(String(64), nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+
+    decisions = relationship(
+        "WithdrawalApplicationDecision",
+        back_populates="application",
+        cascade="all, delete-orphan",
+    )
+
+    __table_args__ = (
+        CheckConstraint("amount > 0 AND amount <= 50000", name="chk_wa_amount_limit"),
+        CheckConstraint("visiting_branch_id <> home_branch_id", name="chk_wa_visiting_not_home"),
+    )
+
+
+class WithdrawalApplicationDecision(Base):
+    __tablename__ = "withdrawal_application_decisions"
+
+    id = Column(String(64), primary_key=True)
+    application_id = Column(String(64), ForeignKey("withdrawal_applications.id", ondelete="CASCADE"), nullable=False)
+    previous_status = Column(String(48), nullable=False)
+    new_status = Column(String(48), nullable=False)
+    reviewer_id = Column(String(64), nullable=False)
+    reviewer_name = Column(String(255), nullable=False)
+    reviewer_role = Column(String(32), nullable=False)
+    reviewer_branch_id = Column(String(64), nullable=False)
+    notes = Column(String(1024), nullable=True)
+    reason_code = Column(String(64), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+
+    application = relationship("WithdrawalApplication", back_populates="decisions")
+
+
+class BranchNotification(Base):
+    __tablename__ = "branch_notifications"
+
+    id = Column(String(64), primary_key=True)
+    target_scope = Column(String(32), nullable=False)
+    target_branch_id = Column(String(64), nullable=False, index=True)
+    target_bank_id = Column(String(64), nullable=True)
+    event_type = Column(String(64), nullable=False)
+    title = Column(String(255), nullable=False)
+    message = Column(String(1024), nullable=False)
+    application_id = Column(String(64), ForeignKey("withdrawal_applications.id"), nullable=False)
+    application_reference = Column(String(64), nullable=False)
+    transaction_id = Column(String(64), nullable=True)
+    customer_id = Column(String(64), nullable=False)
+    customer_name = Column(String(255), nullable=False)
+    amount = Column(Numeric(14, 2), nullable=False)
+    visiting_branch_id = Column(String(64), nullable=False)
+    visiting_branch_name = Column(String(255), nullable=False)
+    home_branch_id = Column(String(64), nullable=False)
+    home_branch_name = Column(String(255), nullable=False)
+    status = Column(String(16), nullable=False, default="UNREAD", index=True)
+    priority = Column(String(16), nullable=False, default="HIGH")
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+    read_at = Column(DateTime(timezone=True), nullable=True)
+    read_by_operator_id = Column(String(64), nullable=True)
+

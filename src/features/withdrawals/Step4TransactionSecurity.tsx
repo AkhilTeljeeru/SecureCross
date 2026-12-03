@@ -1,5 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { Customer, Branch, VerificationSession, Transaction } from '../../api/types';
+import {
+  Customer,
+  Branch,
+  VerificationSession,
+  Transaction,
+  WithdrawalApplication,
+} from '../../api/types';
 import { api, ApiError } from '../../api/client';
 import {
   ShieldCheck,
@@ -16,6 +22,7 @@ interface Step4Props {
   session: VerificationSession;
   amount: number;
   homeBranchData: any;
+  approvedApplication: WithdrawalApplication;
   onAuthorized: (tx: Transaction, authToken: string, jti: string, expiresAt: string) => void;
   onBack: () => void;
 }
@@ -25,7 +32,7 @@ export const Step4TransactionSecurity: React.FC<Step4Props> = ({
   branch,
   session,
   amount,
-  homeBranchData,
+  approvedApplication,
   onAuthorized,
   onBack,
 }) => {
@@ -35,32 +42,33 @@ export const Step4TransactionSecurity: React.FC<Step4Props> = ({
   const [limitData, setLimitData] = useState<any>(null);
 
   useEffect(() => {
-    initiateTransaction();
-    fetchCurrentLimit();
-  }, []);
+    const initiateTransaction = async () => {
+      try {
+        const tx = await api.createWithdrawal({
+          customer_id: customer.id,
+          branch_id: branch.id,
+          amount,
+          verification_session_id: session.id,
+          application_id: approvedApplication.id,
+        });
+        setTransaction(tx);
+      } catch (err: any) {
+        setError(err.message || 'Failed to create withdrawal transaction');
+      }
+    };
 
-  const initiateTransaction = async () => {
-    try {
-      const tx = await api.createWithdrawal({
-        customer_id: customer.id,
-        branch_id: branch.id,
-        amount,
-        verification_session_id: session.id,
-      });
-      setTransaction(tx);
-    } catch (err: any) {
-      setError(err.message || 'Failed to create withdrawal transaction');
-    }
-  };
+    const fetchCurrentLimit = async () => {
+      try {
+        const limits = await api.getWithdrawalLimit(customer.id);
+        setLimitData(limits);
+      } catch (e) {
+        console.error(e);
+      }
+    };
 
-  const fetchCurrentLimit = async () => {
-    try {
-      const limits = await api.getWithdrawalLimit(customer.id);
-      setLimitData(limits);
-    } catch (e) {
-      console.error(e);
-    }
-  };
+    void initiateTransaction();
+    void fetchCurrentLimit();
+  }, [customer.id, branch.id, amount, session.id, approvedApplication.id]);
 
   const handleAuthorize = async () => {
     if (!transaction) return;
@@ -85,6 +93,7 @@ export const Step4TransactionSecurity: React.FC<Step4Props> = ({
   const effectivePolicyLimit = limitData?.daily_limit || limitData?.max_policy_limit || 50000;
   const isAccountActive = customer.account_status === 'ACTIVE';
   const isVerified = session.overall_result === 'VERIFIED';
+  const isHomeBranchApproved = approvedApplication?.status === 'APPROVED';
   const hasSufficientBalance = customer.available_balance >= amount;
   const usedToday = limitData?.used_today || 0;
   const remainingAllowance = limitData ? limitData.remaining_allowance : effectivePolicyLimit;
@@ -106,29 +115,36 @@ export const Step4TransactionSecurity: React.FC<Step4Props> = ({
       code: 'RULE_BIO_VERIFIED',
     },
     {
+      id: 'home_branch_approval',
+      title: '3. Registered Home Branch Manager Approval',
+      passed: isHomeBranchApproved,
+      detail: `${approvedApplication.application_reference} approved by ${approvedApplication.reviewed_by_operator_name || 'Home Branch Manager'} (${approvedApplication.home_branch_name})`,
+      code: 'RULE_HOME_APPROVAL',
+    },
+    {
       id: 'ledger_balance',
-      title: '3. Available Ledger Balance',
+      title: '4. Available Ledger Balance',
       passed: hasSufficientBalance,
       detail: `Available ₹${customer.available_balance.toLocaleString('en-IN')} ≥ requested ₹${amount.toLocaleString('en-IN')}`,
       code: 'RULE_BAL_SUFFICIENT',
     },
     {
       id: 'daily_allowance',
-      title: `4. Prototype Daily Withdrawal Allowance (₹${effectivePolicyLimit.toLocaleString('en-IN')} Cap)`,
+      title: `5. Prototype Daily Withdrawal Allowance (₹${effectivePolicyLimit.toLocaleString('en-IN')} Cap)`,
       passed: withinDailyLimit,
       detail: `Used today: ₹${usedToday.toLocaleString('en-IN')} · Requested: ₹${amount.toLocaleString('en-IN')} · Remaining: ₹${remainingAllowance.toLocaleString('en-IN')}`,
       code: 'RULE_DAILY_LIMIT',
     },
     {
       id: 'cross_branch_policy',
-      title: '5. Cross-Branch Jurisdiction & Operator RBAC',
+      title: '6. Cross-Branch Jurisdiction & Operator RBAC',
       passed: true,
       detail: `Operator authorized for cash transactions at visiting branch (${branch.branch_code})`,
       code: 'RULE_OPERATOR_AUTH',
     },
     {
       id: 'replay_defense',
-      title: '6. Anti-Replay Nonce & Freshness Protection',
+      title: '7. Anti-Replay Nonce & Freshness Protection',
       passed: true,
       detail: `Single-use JTI allocated; 180s strict TTL with bound HMAC-SHA256 signature`,
       code: 'RULE_TOKEN_FRESHNESS',
@@ -149,7 +165,7 @@ export const Step4TransactionSecurity: React.FC<Step4Props> = ({
           Server-Side Authoritative Security Validation
         </h2>
         <p className="text-xs text-[#64748B] mt-1">
-          The backend authoritative engine verifies all risk parameters, daily limit allowances, and identity bounds before generating a cryptographically signed authorization token.
+          The backend authoritative engine verifies the approved Home Branch application, risk parameters, daily limit allowances, and identity bounds before generating a cryptographically signed authorization token.
         </p>
       </div>
 
@@ -166,23 +182,33 @@ export const Step4TransactionSecurity: React.FC<Step4Props> = ({
       {/* Transaction & Amount Overview Header */}
       <div className="p-4 sm:p-5 rounded-xl bg-white border border-[#E2E8F0] shadow-xs grid grid-cols-1 md:grid-cols-4 gap-4 text-xs">
         <div>
-          <span className="text-[10px] font-semibold text-[#64748B] uppercase block">TRANSACTION REF</span>
+          <span className="text-[10px] font-semibold text-[#64748B] uppercase block">
+            TRANSACTION / APPLICATION REF
+          </span>
           <span className="font-bold font-mono text-[#172554] block mt-0.5">
             {transaction?.transaction_reference || 'SC-INITIATING'}
+          </span>
+          <span className="text-[10px] font-mono text-[#2563EB] block">
+            {approvedApplication.application_reference}
           </span>
         </div>
 
         <div>
-          <span className="text-[10px] font-semibold text-[#64748B] uppercase block">REQUESTED WITHDRAWAL</span>
+          <span className="text-[10px] font-semibold text-[#64748B] uppercase block">
+            REQUESTED WITHDRAWAL
+          </span>
           <span className="font-bold font-mono text-lg text-[#16A34A] block mt-0.5 tabular-nums">
             ₹{amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
           </span>
         </div>
 
         <div>
-          <span className="text-[10px] font-semibold text-[#64748B] uppercase block">TODAY'S USAGE (ACCUMULATED)</span>
+          <span className="text-[10px] font-semibold text-[#64748B] uppercase block">
+            TODAY'S USAGE (ACCUMULATED)
+          </span>
           <span className="font-bold font-mono text-[#172554] block mt-0.5 tabular-nums">
-            ₹{usedToday.toLocaleString('en-IN', { minimumFractionDigits: 2 })} / ₹{effectivePolicyLimit.toLocaleString('en-IN')}
+            ₹{usedToday.toLocaleString('en-IN', { minimumFractionDigits: 2 })} / ₹
+            {effectivePolicyLimit.toLocaleString('en-IN')}
           </span>
         </div>
 

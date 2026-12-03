@@ -1,16 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { api } from '../../api/client';
-import { Transaction, Branch, Customer } from '../../api/types';
+import { Transaction, Branch } from '../../api/types';
 import { useAuth } from '../../context/AuthContext';
+import { useNotifications } from '../../context/NotificationsContext';
 import {
   Search,
-  Filter,
-  CheckCircle2,
-  XCircle,
   Clock,
-  ArrowUpDown,
-  Building,
-  KeyRound,
   FileText,
   X,
 } from 'lucide-react';
@@ -21,6 +16,7 @@ interface TransactionHistoryViewProps {
 
 export const TransactionHistoryView: React.FC<TransactionHistoryViewProps> = ({ onViewAudit }) => {
   const { operator } = useAuth();
+  const { lastEvent } = useNotifications();
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [branches, setBranches] = useState<Branch[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -28,11 +24,7 @@ export const TransactionHistoryView: React.FC<TransactionHistoryViewProps> = ({ 
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [selectedTx, setSelectedTx] = useState<Transaction | null>(null);
 
-  useEffect(() => {
-    loadData();
-  }, []);
-
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     try {
       setLoading(true);
       const [txRes, brRes] = await Promise.all([api.getWithdrawals(), api.getBranches()]);
@@ -43,7 +35,20 @@ export const TransactionHistoryView: React.FC<TransactionHistoryViewProps> = ({ 
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  useEffect(() => {
+    if (
+      lastEvent &&
+      (lastEvent.type === 'transaction:updated' || lastEvent.type === 'init_sync')
+    ) {
+      void loadData();
+    }
+  }, [lastEvent, loadData]);
 
   // RBAC Filter: Operators only see transactions at their branch when assigned; Managers & Auditors see all branches
   const accessibleTransactions = transactions.filter((tx) => {
@@ -54,10 +59,12 @@ export const TransactionHistoryView: React.FC<TransactionHistoryViewProps> = ({ 
   });
 
   const filtered = accessibleTransactions.filter((tx) => {
+    const q = searchQuery.toLowerCase();
     const matchesSearch =
-      tx.transaction_reference.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      tx.customer_id.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      tx.id.toLowerCase().includes(searchQuery.toLowerCase());
+      tx.transaction_reference.toLowerCase().includes(q) ||
+      (tx.application_reference || '').toLowerCase().includes(q) ||
+      tx.customer_id.toLowerCase().includes(q) ||
+      tx.id.toLowerCase().includes(q);
 
     const matchesStatus = statusFilter === 'ALL' || tx.status === statusFilter;
 
@@ -92,7 +99,7 @@ export const TransactionHistoryView: React.FC<TransactionHistoryViewProps> = ({ 
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#64748B]" />
             <input
               type="text"
-              placeholder="Search reference, customer..."
+              placeholder="Search reference, app ref, customer..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-[#E2E8F0] rounded-lg text-[#172554] placeholder-[#64748B] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-blue-500/15 shadow-2xs"
@@ -143,9 +150,16 @@ export const TransactionHistoryView: React.FC<TransactionHistoryViewProps> = ({ 
                   className="p-4 space-y-2.5 hover:bg-slate-50 transition-colors cursor-pointer"
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-mono font-bold text-[#172554] text-xs">
-                      {tx.transaction_reference}
-                    </span>
+                    <div>
+                      <span className="font-mono font-bold text-[#172554] text-xs block">
+                        {tx.transaction_reference}
+                      </span>
+                      {tx.application_reference && (
+                        <span className="font-mono text-[10px] text-[#2563EB] block">
+                          {tx.application_reference}
+                        </span>
+                      )}
+                    </div>
                     <span
                       className={`text-[10px] px-2 py-0.5 rounded border uppercase font-bold ${
                         tx.status === 'REDEEMED'
@@ -218,8 +232,15 @@ export const TransactionHistoryView: React.FC<TransactionHistoryViewProps> = ({ 
                       className="hover:bg-slate-50 transition-colors cursor-pointer"
                       onClick={() => setSelectedTx(tx)}
                     >
-                      <td className="py-3 px-4 font-mono font-bold text-[#172554] whitespace-nowrap">
-                        {tx.transaction_reference}
+                      <td className="py-3 px-4 font-mono whitespace-nowrap">
+                        <span className="font-bold text-[#172554] block">
+                          {tx.transaction_reference}
+                        </span>
+                        {tx.application_reference && (
+                          <span className="text-[10px] text-[#2563EB] block">
+                            {tx.application_reference}
+                          </span>
+                        )}
                       </td>
                       <td className="py-3 px-4 font-mono text-[#172554] whitespace-nowrap">
                         {tx.customer_id}
@@ -294,6 +315,14 @@ export const TransactionHistoryView: React.FC<TransactionHistoryViewProps> = ({ 
                 <span className="text-[#64748B]">Transaction ID:</span>
                 <span className="text-[#172554] font-mono font-medium">{selectedTx.id}</span>
               </div>
+              {selectedTx.application_reference && (
+                <div className="flex justify-between p-2.5 rounded-lg bg-[#EFF6FF] border border-blue-200">
+                  <span className="text-[#64748B]">Home Branch Application:</span>
+                  <span className="text-[#2563EB] font-mono font-semibold">
+                    {selectedTx.application_reference}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between p-2.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0]">
                 <span className="text-[#64748B]">Customer ID:</span>
                 <span className="text-[#172554] font-mono font-medium">{selectedTx.customer_id}</span>

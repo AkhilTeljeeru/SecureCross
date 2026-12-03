@@ -6,11 +6,15 @@ from app.main import (
     bank_applications_store,
     branches_store,
     verification_sessions,
+    withdrawal_applications_store,
+    notifications_store,
     transactions_store,
     tokens_store,
     daily_usage_store,
     customers_store,
+    operators_store,
     _default_customers,
+    _default_operators,
 )
 
 client = TestClient(app)
@@ -21,10 +25,14 @@ def reset_state():
     bank_applications_store.clear()
     branches_store.clear()
     verification_sessions.clear()
+    withdrawal_applications_store.clear()
+    notifications_store.clear()
     transactions_store.clear()
     tokens_store.clear()
     daily_usage_store.clear()
     customers_store[:] = _default_customers()
+    operators_store.clear()
+    operators_store.update(_default_operators())
 
 
 def test_clean_initial_state_no_default_banks_or_branches():
@@ -37,9 +45,10 @@ def test_clean_initial_state_no_default_banks_or_branches():
     assert r_branches.json()["branches"] == []
 
 
-def test_bank_onboarding_rbac_and_full_withdrawal_flow():
+def test_bank_onboarding_rbac_home_branch_approval_and_full_withdrawal_flow():
     reset_state()
 
+    # Onboard Visiting Bank (Delhi) + Home Bank (Mumbai BKC)
     app_resp = client.post(
         "/api/v1/bank-applications",
         json={
@@ -61,19 +70,52 @@ def test_bank_onboarding_rbac_and_full_withdrawal_flow():
     assert app_resp.status_code == 201
     app_id = app_resp.json()["id"]
 
-    # OPERATOR cannot approve applications
+    # OPERATOR cannot approve bank applications
     denied = client.post(
         f"/api/v1/admin/bank-applications/{app_id}/approve",
         headers={"x-operator-id": "op_delhi_01"},
     )
     assert denied.status_code == 403
 
-    # MANAGER can approve
+    # MANAGER can approve bank application
     approved = client.post(
         f"/api/v1/admin/bank-applications/{app_id}/approve",
         headers={"x-operator-id": "mgr_delhi_01"},
     )
     assert approved.status_code == 200
+
+    # Onboard customer's Home Bank (Mumbai BKC)
+    home_bank_app = client.post(
+        "/api/v1/bank-applications",
+        json={
+            "legal_name": "HDFC Bank Ltd",
+            "bank_type": "PRIVATE",
+            "registration_licence_number": "RBI/2026/HDFC-01",
+            "official_email": "ops@hdfcbank.example",
+            "declaration_accepted": True,
+            "branches": [
+                {
+                    "id": "br_mumbai_bkc",
+                    "branch_code": "HDFC-BOM-01",
+                    "name": "Mumbai BKC Flagship Branch",
+                    "location": "Mumbai",
+                }
+            ],
+        },
+    )
+    assert home_bank_app.status_code == 201
+    assert (
+        client.post(
+            f"/api/v1/admin/bank-applications/{home_bank_app.json()['id']}/approve",
+            headers={"x-operator-id": "mgr_delhi_01"},
+        ).status_code
+        == 200
+    )
+
+    # Bind terminal branches for segregation-of-duties enforcement
+    client.post("/api/v1/auth/switch-branch", json={"branch_id": "br_test_delhi"}, headers={"x-operator-id": "op_delhi_01"})
+    client.post("/api/v1/auth/switch-branch", json={"branch_id": "br_test_delhi"}, headers={"x-operator-id": "mgr_delhi_01"})
+    client.post("/api/v1/auth/switch-branch", json={"branch_id": "br_mumbai_bkc"}, headers={"x-operator-id": "mgr_mumbai_01"})
 
     # Create verification session at visiting branch
     sess_resp = client.post(
@@ -103,7 +145,59 @@ def test_bank_onboarding_rbac_and_full_withdrawal_flow():
     assert bio_resp.json()["overall_result"] == "VERIFIED"
     cust_id = bio_resp.json()["customer_id"]
 
-    # Create, authorize, and redeem withdrawal
+    # Withdrawal creation without Home Branch approval must fail (403)
+    blocked_tx = client.post(
+        "/api/v1/withdrawals",
+        json={
+            "customer_id": cust_id,
+            "branch_id": "br_test_delhi",
+            "amount": 10000,
+            "verification_session_id": sess_id,
+        },
+        headers={"x-operator-id": "op_delhi_01"},
+    )
+    assert blocked_tx.status_code == 403
+
+    # Submit Withdrawal Application to Home Branch
+    wa_resp = client.post(
+        "/api/v1/withdrawal-applications",
+        json={
+            "verification_session_id": sess_id,
+            "customer_id": cust_id,
+            "visiting_branch_id": "br_test_delhi",
+            "amount": 10000,
+        },
+        headers={"x-operator-id": "op_delhi_01"},
+    )
+    assert wa_resp.status_code == 201
+    wa_id = wa_resp.json()["id"]
+    assert wa_resp.json()["status"] == "PENDING_HOME_BRANCH_APPROVAL"
+
+    # Home Branch Manager sees unread notification
+    hb_notifs = client.get("/api/v1/notifications", headers={"x-operator-id": "mgr_mumbai_01"})
+    assert hb_notifs.status_code == 200
+    assert hb_notifs.json()["home_branch_unread_count"] >= 1
+
+    # Visiting branch cannot self-approve, and OPERATOR/AUDITOR cannot approve
+    assert client.post(f"/api/v1/home-branch/applications/{wa_id}/approve", headers={"x-operator-id": "op_delhi_01"}).status_code == 403
+    assert client.post(f"/api/v1/home-branch/applications/{wa_id}/approve", headers={"x-operator-id": "aud_hq_01"}).status_code == 403
+    assert client.post(f"/api/v1/home-branch/applications/{wa_id}/approve", headers={"x-operator-id": "mgr_delhi_01"}).status_code == 403
+
+    # Home Branch Manager approves application
+    hb_approve = client.post(
+        f"/api/v1/home-branch/applications/{wa_id}/approve",
+        json={"notes": "Verified identity & balance"},
+        headers={"x-operator-id": "mgr_mumbai_01"},
+    )
+    assert hb_approve.status_code == 200
+    assert hb_approve.json()["application"]["status"] == "APPROVED"
+
+    # Visiting branch receives approval notification
+    vis_notifs = client.get("/api/v1/notifications", headers={"x-operator-id": "op_delhi_01"})
+    assert vis_notifs.status_code == 200
+    assert vis_notifs.json()["visiting_branch_unread_count"] >= 1
+
+    # Create, authorize, and redeem withdrawal with approved application_id
     tx_resp = client.post(
         "/api/v1/withdrawals",
         json={
@@ -111,6 +205,7 @@ def test_bank_onboarding_rbac_and_full_withdrawal_flow():
             "branch_id": "br_test_delhi",
             "amount": 10000,
             "verification_session_id": sess_id,
+            "application_id": wa_id,
         },
         headers={"x-operator-id": "op_delhi_01"},
     )

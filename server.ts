@@ -3,6 +3,8 @@ import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
+import { WebSocketServer, WebSocket } from 'ws';
+import { Pool } from 'pg';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -256,6 +258,113 @@ export interface VerificationSession {
   expires_at: string;
 }
 
+export type WithdrawalApplicationStatus =
+  | 'PENDING_HOME_BRANCH_APPROVAL'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'COMPLETED'
+  | 'EXPIRED';
+
+export interface WithdrawalApplicationDecision {
+  id: string;
+  application_id: string;
+  previous_status: WithdrawalApplicationStatus;
+  new_status: WithdrawalApplicationStatus;
+  reviewer_id: string;
+  reviewer_name: string;
+  reviewer_role: string;
+  reviewer_branch_id: string;
+  notes?: string;
+  reason_code?: string;
+  created_at: string;
+}
+
+export interface WithdrawalApplication {
+  id: string;
+  application_reference: string;
+  customer_id: string;
+  customer_name: string;
+  customer_reference: string;
+  synthetic_pan: string;
+  home_bank_id?: string;
+  home_bank_name: string;
+  home_branch_id: string;
+  home_branch_name: string;
+  home_branch_code: string;
+  visiting_bank_id?: string;
+  visiting_bank_name: string;
+  visiting_branch_id: string;
+  visiting_branch_name: string;
+  visiting_branch_code: string;
+  submitted_by_operator_id: string;
+  submitted_by_operator_name: string;
+  submitted_by_role: string;
+  verification_session_id: string;
+  amount: number;
+  currency: 'INR';
+  biometric_summary: {
+    face_status: string;
+    face_confidence: number;
+    liveness_status: string;
+    liveness_score: number;
+    secondary_modality: string;
+    secondary_status: string;
+    secondary_confidence: number;
+    overall_result: string;
+    is_simulated: boolean;
+  };
+  account_snapshot: {
+    account_status: string;
+    available_balance: number;
+    daily_limit: number;
+    remaining_daily_allowance: number;
+  };
+  operator_notes?: string;
+  status: WithdrawalApplicationStatus;
+  reviewed_by_operator_id?: string;
+  reviewed_by_operator_name?: string;
+  reviewed_by_role?: string;
+  decision_notes?: string;
+  rejection_reason_code?: string;
+  decided_at?: string;
+  transaction_id?: string;
+  transaction_reference?: string;
+  completed_at?: string;
+  decisions: WithdrawalApplicationDecision[];
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
+}
+
+export interface BranchNotification {
+  id: string;
+  target_scope: 'HOME_BRANCH' | 'VISITING_BRANCH' | 'PLATFORM';
+  target_branch_id: string;
+  target_bank_id?: string;
+  event_type:
+    | 'WITHDRAWAL_APPLICATION_SUBMITTED'
+    | 'WITHDRAWAL_APPLICATION_APPROVED'
+    | 'WITHDRAWAL_APPLICATION_REJECTED'
+    | 'WITHDRAWAL_DISPENSED';
+  title: string;
+  message: string;
+  application_id: string;
+  application_reference: string;
+  transaction_id?: string;
+  customer_id: string;
+  customer_name: string;
+  amount: number;
+  visiting_branch_id: string;
+  visiting_branch_name: string;
+  home_branch_id: string;
+  home_branch_name: string;
+  status: 'UNREAD' | 'READ';
+  priority: 'HIGH' | 'NORMAL';
+  created_at: string;
+  read_at?: string;
+  read_by_operator_id?: string;
+}
+
 export interface Transaction {
   id: string;
   transaction_reference: string;
@@ -263,6 +372,8 @@ export interface Transaction {
   branch_id: string;
   operator_id: string;
   verification_session_id: string;
+  application_id?: string;
+  application_reference?: string;
   amount: number;
   status: 'CREATED' | 'AUTHORIZED' | 'REDEEMED' | 'REJECTED' | 'EXPIRED' | 'CANCELLED';
   rejection_reason?: string;
@@ -604,6 +715,16 @@ const FIXTURE_OPERATORS: Operator[] = [
     created_at: '2026-01-15T09:00:00Z',
   },
   {
+    id: 'mgr_mumbai_01',
+    username: 'mumbai_home_manager',
+    full_name: 'Rajeshwari Nair',
+    role: 'MANAGER',
+    branch_id: 'br_mumbai_bkc',
+    bank_id: 'bank_hdfc',
+    status: 'ACTIVE',
+    created_at: '2026-01-15T09:00:00Z',
+  },
+  {
     id: 'aud_hq_01',
     username: 'security_auditor',
     full_name: 'Vikramaditya Rao',
@@ -749,6 +870,16 @@ let operators: Operator[] = [
     created_at: '2026-01-15T09:00:00Z',
   },
   {
+    id: 'mgr_mumbai_01',
+    username: 'mumbai_home_manager',
+    full_name: 'Rajeshwari Nair',
+    role: 'MANAGER',
+    branch_id: '',
+    bank_id: '',
+    status: 'ACTIVE',
+    created_at: '2026-01-15T09:00:00Z',
+  },
+  {
     id: 'aud_hq_01',
     username: 'security_auditor',
     full_name: 'Vikramaditya Rao',
@@ -759,9 +890,218 @@ let operators: Operator[] = [
   },
 ];
 let verificationSessions: Map<string, VerificationSession> = new Map();
+let withdrawalApplications: Map<string, WithdrawalApplication> = new Map();
+let branchNotifications: BranchNotification[] = [];
 let transactions: Map<string, Transaction> = new Map();
 let authorizationTokens: Map<string, AuthorizationTokenRecord> = new Map();
 let auditEvents: AuditEvent[] = [];
+
+// Real-time WebSocket & SSE connections + Optional PostgreSQL persistence
+const wsClients = new Set<WebSocket>();
+const sseClients = new Set<Response>();
+let pgPool: Pool | null = null;
+let pgAvailable = false;
+
+async function initPostgresPersistence(): Promise<void> {
+  const dbUrl = process.env.DATABASE_URL;
+  if (!dbUrl || dbUrl.includes('MY_') || dbUrl.trim() === '') return;
+  try {
+    const pool = new Pool({ connectionString: dbUrl, connectionTimeoutMillis: 2500 });
+    await pool.query('SELECT 1');
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS withdrawal_applications (
+        id VARCHAR(64) PRIMARY KEY,
+        application_reference VARCHAR(64) UNIQUE NOT NULL,
+        home_branch_id VARCHAR(64) NOT NULL,
+        visiting_branch_id VARCHAR(64) NOT NULL,
+        customer_id VARCHAR(64) NOT NULL,
+        status VARCHAR(48) NOT NULL,
+        payload JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS withdrawal_application_decisions (
+        id VARCHAR(64) PRIMARY KEY,
+        application_id VARCHAR(64) NOT NULL REFERENCES withdrawal_applications(id) ON DELETE CASCADE,
+        new_status VARCHAR(48) NOT NULL,
+        reviewer_id VARCHAR(64) NOT NULL,
+        payload JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS branch_notifications (
+        id VARCHAR(64) PRIMARY KEY,
+        target_branch_id VARCHAR(64) NOT NULL,
+        target_scope VARCHAR(32) NOT NULL,
+        status VARCHAR(16) NOT NULL,
+        payload JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL
+      );
+    `);
+
+    const appRows = await pool.query('SELECT payload FROM withdrawal_applications ORDER BY created_at DESC');
+    for (const row of appRows.rows) {
+      if (row.payload?.id) {
+        withdrawalApplications.set(row.payload.id, row.payload as WithdrawalApplication);
+      }
+    }
+    const notifRows = await pool.query('SELECT payload FROM branch_notifications ORDER BY created_at DESC LIMIT 500');
+    branchNotifications = notifRows.rows
+      .map((r) => r.payload as BranchNotification)
+      .filter((n) => Boolean(n?.id));
+
+    pgPool = pool;
+    pgAvailable = true;
+    console.log('PostgreSQL persistence active for Home Branch applications and notifications.');
+  } catch (err) {
+    pgPool = null;
+    pgAvailable = false;
+  }
+}
+
+async function persistWithdrawalApplication(appRecord: WithdrawalApplication): Promise<void> {
+  if (!pgPool || !pgAvailable) return;
+  try {
+    await pgPool.query(
+      `INSERT INTO withdrawal_applications
+         (id, application_reference, home_branch_id, visiting_branch_id, customer_id, status, payload, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
+       ON CONFLICT (id) DO UPDATE SET
+         status = EXCLUDED.status,
+         payload = EXCLUDED.payload,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        appRecord.id,
+        appRecord.application_reference,
+        appRecord.home_branch_id,
+        appRecord.visiting_branch_id,
+        appRecord.customer_id,
+        appRecord.status,
+        JSON.stringify(appRecord),
+        appRecord.created_at,
+        appRecord.updated_at,
+      ]
+    );
+  } catch (err) {
+    console.error('Failed to persist withdrawal application to PostgreSQL:', err);
+  }
+}
+
+async function persistApplicationDecision(decision: WithdrawalApplicationDecision): Promise<void> {
+  if (!pgPool || !pgAvailable) return;
+  try {
+    await pgPool.query(
+      `INSERT INTO withdrawal_application_decisions
+         (id, application_id, new_status, reviewer_id, payload, created_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        decision.id,
+        decision.application_id,
+        decision.new_status,
+        decision.reviewer_id,
+        JSON.stringify(decision),
+        decision.created_at,
+      ]
+    );
+  } catch (err) {
+    console.error('Failed to persist application decision to PostgreSQL:', err);
+  }
+}
+
+async function persistBranchNotification(notif: BranchNotification): Promise<void> {
+  if (!pgPool || !pgAvailable) return;
+  try {
+    await pgPool.query(
+      `INSERT INTO branch_notifications
+         (id, target_branch_id, target_scope, status, payload, created_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+       ON CONFLICT (id) DO UPDATE SET
+         status = EXCLUDED.status,
+         payload = EXCLUDED.payload`,
+      [
+        notif.id,
+        notif.target_branch_id,
+        notif.target_scope,
+        notif.status,
+        JSON.stringify(notif),
+        notif.created_at,
+      ]
+    );
+  } catch (err) {
+    console.error('Failed to persist branch notification to PostgreSQL:', err);
+  }
+}
+
+function broadcastRealtimeEvent(eventName: string, data: Record<string, any>): void {
+  const envelope = JSON.stringify({
+    type: eventName,
+    data,
+    timestamp: new Date().toISOString(),
+  });
+
+  for (const client of wsClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      try {
+        client.send(envelope);
+      } catch {
+        wsClients.delete(client);
+      }
+    } else if (client.readyState === WebSocket.CLOSED || client.readyState === WebSocket.CLOSING) {
+      wsClients.delete(client);
+    }
+  }
+
+  for (const sseRes of sseClients) {
+    try {
+      sseRes.write(`data: ${envelope}\n\n`);
+    } catch {
+      sseClients.delete(sseRes);
+    }
+  }
+}
+
+function createAndBroadcastNotification(params: {
+  target_scope: BranchNotification['target_scope'];
+  target_branch_id: string;
+  target_bank_id?: string;
+  event_type: BranchNotification['event_type'];
+  title: string;
+  message: string;
+  appRecord: WithdrawalApplication;
+  transaction_id?: string;
+  priority?: BranchNotification['priority'];
+}): BranchNotification {
+  const notif: BranchNotification = {
+    id: `notif_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+    target_scope: params.target_scope,
+    target_branch_id: params.target_branch_id,
+    target_bank_id: params.target_bank_id,
+    event_type: params.event_type,
+    title: params.title,
+    message: params.message,
+    application_id: params.appRecord.id,
+    application_reference: params.appRecord.application_reference,
+    transaction_id: params.transaction_id,
+    customer_id: params.appRecord.customer_id,
+    customer_name: params.appRecord.customer_name,
+    amount: params.appRecord.amount,
+    visiting_branch_id: params.appRecord.visiting_branch_id,
+    visiting_branch_name: params.appRecord.visiting_branch_name,
+    home_branch_id: params.appRecord.home_branch_id,
+    home_branch_name: params.appRecord.home_branch_name,
+    status: 'UNREAD',
+    priority: params.priority || 'HIGH',
+    created_at: new Date().toISOString(),
+  };
+
+  branchNotifications.unshift(notif);
+  if (branchNotifications.length > 500) {
+    branchNotifications.pop();
+  }
+  void persistBranchNotification(notif);
+  broadcastRealtimeEvent('notification:created', { notification: notif });
+  return notif;
+}
 
 // Daily withdrawal usage tracker
 const dailyUsageTracker: Map<string, number> = new Map();
@@ -1124,6 +1464,40 @@ app.post('/api/v1/auth/login', verificationRateLimiter, (req: Request, res: Resp
 app.get('/api/v1/auth/me', requireOperator, (req: AuthenticatedRequest, res: Response) => {
   const operator = req.operator!;
   const branch = branches.find((b) => b.id === operator.branch_id) || null;
+  res.json({ operator, branch });
+});
+
+app.post('/api/v1/auth/switch-branch', requireOperator, (req: AuthenticatedRequest, res: Response) => {
+  const operator = req.operator!;
+  const { branch_id } = req.body || {};
+
+  if (branch_id === '' || branch_id === null) {
+    operator.branch_id = '';
+    operator.bank_id = '';
+    return res.json({ operator, branch: null });
+  }
+
+  if (typeof branch_id !== 'string' || !branch_id.trim()) {
+    return res.status(400).json({ error: 'Valid branch_id string is required' });
+  }
+
+  const branch = branches.find((b) => b.id === branch_id && b.status === 'ACTIVE');
+  if (!branch) {
+    return res.status(404).json({ error: 'Target branch not found or inactive' });
+  }
+
+  operator.branch_id = branch.id;
+  operator.bank_id = branch.bank_id || '';
+
+  recordAudit(
+    'OPERATOR_BRANCH_SWITCHED',
+    operator.id,
+    operator.role,
+    'SUCCESS',
+    { branch_id: branch.id, bank_id: operator.bank_id },
+    'TERMINAL_REBOUND'
+  );
+
   res.json({ operator, branch });
 });
 
@@ -2419,11 +2793,621 @@ app.post('/api/v1/home-branch/verify', requireOperator, async (req: Authenticate
 });
 
 // -------------------------------------------------------------
+// Home Branch Withdrawal Applications & Real-Time Notifications
+// -------------------------------------------------------------
+function resolveHomeBranchDetails(customer: Customer) {
+  const homeBranch =
+    branches.find((b) => b.id === customer.home_branch_id) ||
+    FIXTURE_BRANCHES.find((b) => b.id === customer.home_branch_id);
+  const homeBank =
+    banks.find((b) => b.id === (customer.home_bank_id || homeBranch?.bank_id)) ||
+    FIXTURE_BANKS.find((b) => b.id === (customer.home_bank_id || homeBranch?.bank_id));
+
+  return {
+    homeBranchId: customer.home_branch_id,
+    homeBranchName: homeBranch?.name || 'Registered Home Branch',
+    homeBranchCode: homeBranch?.branch_code || customer.home_branch_id.toUpperCase(),
+    homeBankId: homeBank?.id || customer.home_bank_id || homeBranch?.bank_id,
+    homeBankName: homeBank?.legal_name || homeBranch?.bank_name || 'Home Financial Institution',
+  };
+}
+
+app.post('/api/v1/withdrawal-applications', requireRole(['OPERATOR', 'MANAGER']), (req: AuthenticatedRequest, res: Response) => {
+  const operator = req.operator!;
+  const { verification_session_id, customer_id, visiting_branch_id, amount, operator_notes } = req.body || {};
+
+  if (!verification_session_id || !customer_id || !visiting_branch_id || amount === undefined) {
+    return res.status(400).json({
+      error: 'verification_session_id, customer_id, visiting_branch_id, and amount are required',
+      error_code: 'INVALID_APPLICATION_PAYLOAD',
+    });
+  }
+
+  const amt = Number(amount);
+  if (!Number.isFinite(amt) || amt <= 0) {
+    return res.status(400).json({ error: 'Withdrawal amount must be a positive finite number', error_code: 'INVALID_AMOUNT' });
+  }
+
+  const session = verificationSessions.get(verification_session_id);
+  if (
+    !session ||
+    session.overall_result !== 'VERIFIED' ||
+    session.customer_id !== customer_id ||
+    session.branch_id !== visiting_branch_id
+  ) {
+    return res.status(403).json({
+      error: 'Biometric verification session missing, unverified, or bound to a different customer/branch',
+      error_code: 'VERIFICATION_SESSION_INVALID',
+    });
+  }
+
+  if (new Date(session.expires_at) < new Date()) {
+    return res.status(403).json({
+      error: 'Biometric verification session has expired',
+      error_code: 'SESSION_EXPIRED_TTL',
+    });
+  }
+
+  const visitingBranch = branches.find((b) => b.id === visiting_branch_id && b.status === 'ACTIVE');
+  if (!visitingBranch) {
+    return res.status(404).json({ error: 'Visiting branch not found or inactive', error_code: 'BRANCH_NOT_ACTIVE' });
+  }
+
+  const customer = customers.find((c) => c.id === customer_id);
+  if (!customer) {
+    return res.status(404).json({ error: 'Customer not found', error_code: 'UNKNOWN_CUSTOMER' });
+  }
+
+  if (customer.home_branch_id === visiting_branch_id) {
+    return res.status(400).json({
+      error: 'Visiting branch must differ from registered home branch',
+      error_code: 'VISITING_BRANCH_IS_HOME_BRANCH',
+    });
+  }
+
+  if (customer.account_status !== 'ACTIVE') {
+    return res.status(403).json({
+      error: `Customer account is not active (Status: ${customer.account_status})`,
+      error_code: 'ACCOUNT_NOT_ACTIVE',
+    });
+  }
+
+  const effectiveLimit = Math.min(customer.daily_withdrawal_limit, DAILY_LIMIT_MAX);
+  const usedToday = getDailyUsage(customer.id);
+  const remainingAllowance = Math.max(0, effectiveLimit - usedToday);
+
+  if (amt > customer.available_balance) {
+    return res.status(400).json({
+      error: `Requested ₹${amt.toLocaleString()} exceeds available balance ₹${customer.available_balance.toLocaleString()}`,
+      error_code: 'INSUFFICIENT_BALANCE',
+    });
+  }
+
+  if (amt > remainingAllowance) {
+    return res.status(400).json({
+      error: `Requested ₹${amt.toLocaleString()} exceeds remaining daily allowance ₹${remainingAllowance.toLocaleString()}`,
+      error_code: 'DAILY_LIMIT_EXCEEDED',
+    });
+  }
+
+  // Idempotent return if an open or approved application already exists for this verification session
+  const existingOpen = Array.from(withdrawalApplications.values()).find(
+    (a) =>
+      a.verification_session_id === verification_session_id &&
+      (a.status === 'PENDING_HOME_BRANCH_APPROVAL' || a.status === 'APPROVED')
+  );
+  if (existingOpen) {
+    return res.status(200).json(existingOpen);
+  }
+
+  const homeDetails = resolveHomeBranchDetails(customer);
+  const visitingBank = banks.find((b) => b.id === visitingBranch.bank_id);
+  const now = new Date();
+  const appId = `wa_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const appRef = `WA-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+
+  const appRecord: WithdrawalApplication = {
+    id: appId,
+    application_reference: appRef,
+    customer_id: customer.id,
+    customer_name: customer.full_name,
+    customer_reference: customer.customer_reference,
+    synthetic_pan: customer.synthetic_pan,
+    home_bank_id: homeDetails.homeBankId,
+    home_bank_name: homeDetails.homeBankName,
+    home_branch_id: homeDetails.homeBranchId,
+    home_branch_name: homeDetails.homeBranchName,
+    home_branch_code: homeDetails.homeBranchCode,
+    visiting_bank_id: visitingBranch.bank_id,
+    visiting_bank_name: visitingBank?.legal_name || visitingBranch.bank_name || 'Participating Bank',
+    visiting_branch_id: visitingBranch.id,
+    visiting_branch_name: visitingBranch.name,
+    visiting_branch_code: visitingBranch.branch_code,
+    submitted_by_operator_id: operator.id,
+    submitted_by_operator_name: operator.full_name,
+    submitted_by_role: operator.role,
+    verification_session_id: session.id,
+    amount: amt,
+    currency: 'INR',
+    biometric_summary: {
+      face_status: session.face_result.status,
+      face_confidence: session.face_result.confidence_score,
+      liveness_status: session.face_result.liveness_status,
+      liveness_score: session.face_result.liveness_score,
+      secondary_modality: session.additional_biometric_result.modality,
+      secondary_status: session.additional_biometric_result.status,
+      secondary_confidence: session.additional_biometric_result.confidence_score,
+      overall_result: session.overall_result,
+      is_simulated: Boolean(session.simulation_mode?.is_simulated ?? true),
+    },
+    account_snapshot: {
+      account_status: customer.account_status,
+      available_balance: customer.available_balance,
+      daily_limit: effectiveLimit,
+      remaining_daily_allowance: remainingAllowance,
+    },
+    operator_notes: typeof operator_notes === 'string' ? operator_notes.trim().slice(0, 500) : '',
+    status: 'PENDING_HOME_BRANCH_APPROVAL',
+    decisions: [],
+    created_at: now.toISOString(),
+    updated_at: now.toISOString(),
+    expires_at: new Date(now.getTime() + 15 * 60 * 1000).toISOString(),
+  };
+
+  withdrawalApplications.set(appId, appRecord);
+  void persistWithdrawalApplication(appRecord);
+
+  const notif = createAndBroadcastNotification({
+    target_scope: 'HOME_BRANCH',
+    target_branch_id: appRecord.home_branch_id,
+    target_bank_id: appRecord.home_bank_id,
+    event_type: 'WITHDRAWAL_APPLICATION_SUBMITTED',
+    title: 'New Cross-Branch Withdrawal Application',
+    message: `${appRecord.customer_name} (${appRecord.customer_reference}) requested ₹${amt.toLocaleString('en-IN')} at ${appRecord.visiting_branch_name}.`,
+    appRecord,
+    priority: 'HIGH',
+  });
+
+  broadcastRealtimeEvent('withdrawal_application:submitted', {
+    application: appRecord,
+    notification: notif,
+  });
+
+  recordAudit(
+    'WITHDRAWAL_APPLICATION_SUBMITTED',
+    operator.id,
+    operator.role,
+    'SUCCESS',
+    {
+      application_id: appRecord.id,
+      application_reference: appRecord.application_reference,
+      customer_id: appRecord.customer_id,
+      visiting_branch_id: appRecord.visiting_branch_id,
+      home_branch_id: appRecord.home_branch_id,
+      amount: appRecord.amount,
+    },
+    'AWAITING_HOME_BRANCH_APPROVAL',
+    undefined,
+    undefined,
+    appRecord.home_bank_id
+  );
+
+  res.status(201).json(appRecord);
+});
+
+app.get('/api/v1/withdrawal-applications', requireOperator, (req: AuthenticatedRequest, res: Response) => {
+  const operator = req.operator!;
+  const { status, branch_id, search } = req.query;
+  let list = Array.from(withdrawalApplications.values());
+
+  if (operator.branch_id && operator.role !== 'AUDITOR') {
+    list = list.filter((a) => a.visiting_branch_id === operator.branch_id || a.home_branch_id === operator.branch_id);
+  }
+  if (branch_id && branch_id !== 'ALL') {
+    list = list.filter((a) => a.visiting_branch_id === branch_id || a.home_branch_id === branch_id);
+  }
+  if (status && status !== 'ALL') {
+    list = list.filter((a) => a.status === status);
+  }
+  if (search) {
+    const q = String(search).toLowerCase();
+    list = list.filter(
+      (a) =>
+        a.application_reference.toLowerCase().includes(q) ||
+        a.customer_name.toLowerCase().includes(q) ||
+        a.customer_reference.toLowerCase().includes(q) ||
+        a.visiting_branch_name.toLowerCase().includes(q) ||
+        a.home_branch_name.toLowerCase().includes(q)
+    );
+  }
+
+  list.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  res.json({ applications: list });
+});
+
+app.get('/api/v1/withdrawal-applications/:id', requireOperator, (req: AuthenticatedRequest, res: Response) => {
+  const operator = req.operator!;
+  const appRecord = withdrawalApplications.get(req.params.id);
+  if (!appRecord) {
+    return res.status(404).json({ error: 'Withdrawal application not found' });
+  }
+  if (
+    operator.branch_id &&
+    operator.role !== 'AUDITOR' &&
+    operator.branch_id !== appRecord.visiting_branch_id &&
+    operator.branch_id !== appRecord.home_branch_id
+  ) {
+    return res.status(403).json({
+      error: 'Forbidden: operator is not scoped to the visiting or home branch of this application',
+      error_code: 'BRANCH_SCOPING_VIOLATION',
+    });
+  }
+  res.json(appRecord);
+});
+
+app.get('/api/v1/home-branch/applications', requireOperator, (req: AuthenticatedRequest, res: Response) => {
+  const operator = req.operator!;
+  const { status, home_branch_id, search } = req.query;
+  let list = Array.from(withdrawalApplications.values());
+
+  if (operator.branch_id && operator.role !== 'AUDITOR') {
+    // Home branch sees applications targeted to its branch; if operator is at a visiting branch only, do not expose other branches' incoming queues
+    list = list.filter((a) => a.home_branch_id === operator.branch_id);
+  } else if (home_branch_id && home_branch_id !== 'ALL') {
+    list = list.filter((a) => a.home_branch_id === home_branch_id);
+  }
+
+  if (status && status !== 'ALL') {
+    list = list.filter((a) => a.status === status);
+  }
+  if (search) {
+    const q = String(search).toLowerCase();
+    list = list.filter(
+      (a) =>
+        a.application_reference.toLowerCase().includes(q) ||
+        a.customer_name.toLowerCase().includes(q) ||
+        a.customer_reference.toLowerCase().includes(q) ||
+        a.visiting_branch_name.toLowerCase().includes(q)
+    );
+  }
+
+  list.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  res.json({ applications: list });
+});
+
+function checkHomeBranchReviewerAuthorization(appRecord: WithdrawalApplication, operator: Operator): { ok: boolean; statusCode?: number; error?: string; errorCode?: string } {
+  if (operator.branch_id && operator.branch_id === appRecord.visiting_branch_id) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'Segregation of duties violation: the visiting (Non-Home) branch cannot self-approve its own withdrawal application.',
+      errorCode: 'VISITING_BRANCH_CANNOT_SELF_APPROVE',
+    };
+  }
+  if (operator.branch_id && operator.branch_id !== appRecord.home_branch_id) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: `Only an authorized Manager at the registered Home Branch (${appRecord.home_branch_name}) can decide this application.`,
+      errorCode: 'WRONG_HOME_BRANCH',
+    };
+  }
+  if (!operator.branch_id && operator.id === appRecord.submitted_by_operator_id) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'Segregation of duties violation: the submitting operator cannot approve their own application. Switch to a Home Branch Manager profile.',
+      errorCode: 'SELF_APPROVAL_PROHIBITED',
+    };
+  }
+  return { ok: true };
+}
+
+app.post('/api/v1/home-branch/applications/:id/approve', requireRole(['MANAGER']), (req: AuthenticatedRequest, res: Response) => {
+  const operator = req.operator!;
+  const appRecord = withdrawalApplications.get(req.params.id);
+  if (!appRecord) {
+    return res.status(404).json({ error: 'Withdrawal application not found' });
+  }
+
+  const authz = checkHomeBranchReviewerAuthorization(appRecord, operator);
+  if (!authz.ok) {
+    recordAudit(
+      'HOME_BRANCH_APPROVAL_DENIED',
+      operator.id,
+      operator.role,
+      'DENIED',
+      { application_id: appRecord.id, home_branch_id: appRecord.home_branch_id, operator_branch_id: operator.branch_id },
+      authz.errorCode
+    );
+    return res.status(authz.statusCode || 403).json({ error: authz.error, error_code: authz.errorCode });
+  }
+
+  if (appRecord.status !== 'PENDING_HOME_BRANCH_APPROVAL') {
+    return res.status(409).json({
+      error: `Application is already finalized with status '${appRecord.status}'`,
+      error_code: 'APPLICATION_ALREADY_DECIDED',
+    });
+  }
+
+  if (new Date(appRecord.expires_at) < new Date()) {
+    appRecord.status = 'EXPIRED';
+    appRecord.updated_at = new Date().toISOString();
+    void persistWithdrawalApplication(appRecord);
+    return res.status(400).json({ error: 'Withdrawal application has expired before Home Branch decision', error_code: 'APPLICATION_EXPIRED' });
+  }
+
+  const customer = customers.find((c) => c.id === appRecord.customer_id);
+  if (!customer || customer.account_status !== 'ACTIVE') {
+    return res.status(403).json({ error: 'Customer account is inactive or frozen', error_code: 'ACCOUNT_NOT_ACTIVE' });
+  }
+
+  const effectiveLimit = Math.min(customer.daily_withdrawal_limit, DAILY_LIMIT_MAX);
+  const remainingAllowance = Math.max(0, effectiveLimit - getDailyUsage(customer.id));
+  if (appRecord.amount > customer.available_balance || appRecord.amount > remainingAllowance) {
+    return res.status(400).json({
+      error: 'Customer balance or daily allowance is insufficient at time of Home Branch review',
+      error_code: 'INSUFFICIENT_FUNDS_OR_LIMIT',
+    });
+  }
+
+  const { notes, reason_code } = req.body || {};
+  const nowIso = new Date().toISOString();
+  const decision: WithdrawalApplicationDecision = {
+    id: `wad_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    application_id: appRecord.id,
+    previous_status: appRecord.status,
+    new_status: 'APPROVED',
+    reviewer_id: operator.id,
+    reviewer_name: operator.full_name,
+    reviewer_role: operator.role,
+    reviewer_branch_id: operator.branch_id || appRecord.home_branch_id,
+    notes: typeof notes === 'string' && notes.trim() ? notes.trim() : 'Approved by registered Home Branch Manager after identity & account verification.',
+    reason_code: typeof reason_code === 'string' && reason_code.trim() ? reason_code.trim() : 'HOME_BRANCH_APPROVED',
+    created_at: nowIso,
+  };
+
+  appRecord.status = 'APPROVED';
+  appRecord.reviewed_by_operator_id = operator.id;
+  appRecord.reviewed_by_operator_name = operator.full_name;
+  appRecord.reviewed_by_role = operator.role;
+  appRecord.decision_notes = decision.notes;
+  appRecord.decided_at = nowIso;
+  appRecord.updated_at = nowIso;
+  appRecord.decisions.unshift(decision);
+
+  void persistWithdrawalApplication(appRecord);
+  void persistApplicationDecision(decision);
+
+  const notif = createAndBroadcastNotification({
+    target_scope: 'VISITING_BRANCH',
+    target_branch_id: appRecord.visiting_branch_id,
+    target_bank_id: appRecord.visiting_bank_id,
+    event_type: 'WITHDRAWAL_APPLICATION_APPROVED',
+    title: 'Home Branch Approved Withdrawal',
+    message: `${appRecord.home_branch_name} approved ${appRecord.application_reference} (₹${appRecord.amount.toLocaleString('en-IN')}). Proceed to Security Gate.`,
+    appRecord,
+    priority: 'HIGH',
+  });
+
+  broadcastRealtimeEvent('withdrawal_application:decided', {
+    application: appRecord,
+    decision,
+    notification: notif,
+  });
+
+  recordAudit(
+    'HOME_BRANCH_APPLICATION_APPROVED',
+    operator.id,
+    operator.role,
+    'SUCCESS',
+    {
+      application_id: appRecord.id,
+      application_reference: appRecord.application_reference,
+      home_branch_id: appRecord.home_branch_id,
+      visiting_branch_id: appRecord.visiting_branch_id,
+      amount: appRecord.amount,
+    },
+    decision.reason_code,
+    undefined,
+    undefined,
+    appRecord.home_bank_id
+  );
+
+  res.json({ application: appRecord, decision });
+});
+
+app.post('/api/v1/home-branch/applications/:id/reject', requireRole(['MANAGER']), (req: AuthenticatedRequest, res: Response) => {
+  const operator = req.operator!;
+  const appRecord = withdrawalApplications.get(req.params.id);
+  if (!appRecord) {
+    return res.status(404).json({ error: 'Withdrawal application not found' });
+  }
+
+  const authz = checkHomeBranchReviewerAuthorization(appRecord, operator);
+  if (!authz.ok) {
+    recordAudit(
+      'HOME_BRANCH_REJECTION_DENIED',
+      operator.id,
+      operator.role,
+      'DENIED',
+      { application_id: appRecord.id, home_branch_id: appRecord.home_branch_id, operator_branch_id: operator.branch_id },
+      authz.errorCode
+    );
+    return res.status(authz.statusCode || 403).json({ error: authz.error, error_code: authz.errorCode });
+  }
+
+  if (appRecord.status !== 'PENDING_HOME_BRANCH_APPROVAL') {
+    return res.status(409).json({
+      error: `Application is already finalized with status '${appRecord.status}'`,
+      error_code: 'APPLICATION_ALREADY_DECIDED',
+    });
+  }
+
+  const { notes, reason_code } = req.body || {};
+  const nowIso = new Date().toISOString();
+  const resolvedNotes = typeof notes === 'string' && notes.trim() ? notes.trim() : 'Withdrawal application declined by registered Home Branch Manager.';
+  const resolvedCode = typeof reason_code === 'string' && reason_code.trim() ? reason_code.trim() : 'HOME_BRANCH_REJECTED';
+
+  const decision: WithdrawalApplicationDecision = {
+    id: `wad_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    application_id: appRecord.id,
+    previous_status: appRecord.status,
+    new_status: 'REJECTED',
+    reviewer_id: operator.id,
+    reviewer_name: operator.full_name,
+    reviewer_role: operator.role,
+    reviewer_branch_id: operator.branch_id || appRecord.home_branch_id,
+    notes: resolvedNotes,
+    reason_code: resolvedCode,
+    created_at: nowIso,
+  };
+
+  appRecord.status = 'REJECTED';
+  appRecord.reviewed_by_operator_id = operator.id;
+  appRecord.reviewed_by_operator_name = operator.full_name;
+  appRecord.reviewed_by_role = operator.role;
+  appRecord.decision_notes = resolvedNotes;
+  appRecord.rejection_reason_code = resolvedCode;
+  appRecord.decided_at = nowIso;
+  appRecord.updated_at = nowIso;
+  appRecord.decisions.unshift(decision);
+
+  void persistWithdrawalApplication(appRecord);
+  void persistApplicationDecision(decision);
+
+  const notif = createAndBroadcastNotification({
+    target_scope: 'VISITING_BRANCH',
+    target_branch_id: appRecord.visiting_branch_id,
+    target_bank_id: appRecord.visiting_bank_id,
+    event_type: 'WITHDRAWAL_APPLICATION_REJECTED',
+    title: 'Home Branch Declined Withdrawal',
+    message: `${appRecord.home_branch_name} declined ${appRecord.application_reference}: ${resolvedNotes}`,
+    appRecord,
+    priority: 'HIGH',
+  });
+
+  broadcastRealtimeEvent('withdrawal_application:decided', {
+    application: appRecord,
+    decision,
+    notification: notif,
+  });
+
+  recordAudit(
+    'HOME_BRANCH_APPLICATION_REJECTED',
+    operator.id,
+    operator.role,
+    'DENIED',
+    {
+      application_id: appRecord.id,
+      application_reference: appRecord.application_reference,
+      reason_code: resolvedCode,
+      notes: resolvedNotes,
+    },
+    resolvedCode,
+    undefined,
+    undefined,
+    appRecord.home_bank_id
+  );
+
+  res.json({ application: appRecord, decision });
+});
+
+app.get('/api/v1/notifications', requireOperator, (req: AuthenticatedRequest, res: Response) => {
+  const operator = req.operator!;
+  let scoped = branchNotifications;
+  if (operator.branch_id && operator.role !== 'AUDITOR') {
+    scoped = branchNotifications.filter((n) => n.target_branch_id === operator.branch_id);
+  }
+  const unread = scoped.filter((n) => n.status === 'UNREAD');
+  const homeUnread = unread.filter((n) => n.target_scope === 'HOME_BRANCH');
+  const visitingUnread = unread.filter((n) => n.target_scope === 'VISITING_BRANCH');
+  const pendingHomeApps = Array.from(withdrawalApplications.values()).filter(
+    (a) =>
+      a.status === 'PENDING_HOME_BRANCH_APPROVAL' &&
+      (!operator.branch_id || operator.role === 'AUDITOR' || a.home_branch_id === operator.branch_id)
+  );
+
+  res.json({
+    notifications: scoped,
+    unread_count: unread.length,
+    home_branch_unread_count: homeUnread.length,
+    visiting_branch_unread_count: visitingUnread.length,
+    pending_home_branch_applications_count: pendingHomeApps.length,
+  });
+});
+
+app.post('/api/v1/notifications/read-all', requireOperator, (req: AuthenticatedRequest, res: Response) => {
+  const operator = req.operator!;
+  const nowIso = new Date().toISOString();
+  let updated = 0;
+
+  for (const n of branchNotifications) {
+    if (
+      n.status === 'UNREAD' &&
+      (!operator.branch_id || operator.role === 'AUDITOR' || n.target_branch_id === operator.branch_id)
+    ) {
+      n.status = 'READ';
+      n.read_at = nowIso;
+      n.read_by_operator_id = operator.id;
+      updated++;
+      void persistBranchNotification(n);
+    }
+  }
+
+  broadcastRealtimeEvent('notification:read', { all: true, operator_id: operator.id });
+  res.json({ marked_read: updated });
+});
+
+app.post('/api/v1/notifications/:id/read', requireOperator, (req: AuthenticatedRequest, res: Response) => {
+  const operator = req.operator!;
+  const notif = branchNotifications.find((n) => n.id === req.params.id);
+  if (!notif) {
+    return res.status(404).json({ error: 'Notification not found' });
+  }
+  if (operator.branch_id && operator.role !== 'AUDITOR' && notif.target_branch_id !== operator.branch_id) {
+    return res.status(403).json({ error: 'Forbidden: notification belongs to another branch' });
+  }
+  if (notif.status !== 'READ') {
+    notif.status = 'READ';
+    notif.read_at = new Date().toISOString();
+    notif.read_by_operator_id = operator.id;
+    void persistBranchNotification(notif);
+    broadcastRealtimeEvent('notification:read', { notification_id: notif.id });
+  }
+  res.json(notif);
+});
+
+app.get('/api/v1/notifications/stream', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  sseClients.add(res);
+  res.write(`data: ${JSON.stringify({ type: 'init_sync', data: { connected: true, transport: 'sse' }, timestamp: new Date().toISOString() })}\n\n`);
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(': keep-alive\n\n');
+    } catch {
+      clearInterval(keepAlive);
+      sseClients.delete(res);
+    }
+  }, 15000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    sseClients.delete(res);
+  });
+});
+
+// -------------------------------------------------------------
 // Withdrawal Workflow Endpoints (RBAC: OPERATOR or MANAGER to initiate/authorize/redeem; AUDITOR read-only)
 // -------------------------------------------------------------
 app.post('/api/v1/withdrawals', requireRole(['OPERATOR', 'MANAGER']), (req: AuthenticatedRequest, res: Response) => {
   const operator = req.operator!;
-  const { customer_id, branch_id, amount, verification_session_id } = req.body || {};
+  const { customer_id, branch_id, amount, verification_session_id, application_id } = req.body || {};
 
   if (!customer_id || !branch_id || amount === undefined || !verification_session_id) {
     return res.status(400).json({ error: 'customer_id, branch_id, amount, and verification_session_id are required' });
@@ -2467,6 +3451,35 @@ app.post('/api/v1/withdrawals', requireRole(['OPERATOR', 'MANAGER']), (req: Auth
     });
   }
 
+  if (!application_id || typeof application_id !== 'string') {
+    return res.status(403).json({
+      error: 'Registered Home Branch approval (application_id) is required before proceeding to transaction authorization.',
+      error_code: 'HOME_BRANCH_APPROVAL_REQUIRED',
+    });
+  }
+
+  const appRecord = withdrawalApplications.get(application_id);
+  if (
+    !appRecord ||
+    appRecord.status !== 'APPROVED' ||
+    appRecord.customer_id !== customer.id ||
+    appRecord.visiting_branch_id !== branch_id ||
+    Number(appRecord.amount) !== amt ||
+    appRecord.verification_session_id !== verification_session_id
+  ) {
+    return res.status(403).json({
+      error: 'Home Branch withdrawal application is missing, unapproved, expired, or does not match session/amount.',
+      error_code: 'HOME_BRANCH_APPROVAL_REQUIRED',
+    });
+  }
+
+  const alreadyUsedTx = Array.from(transactions.values()).find(
+    (t) => t.application_id === appRecord.id && (t.status === 'CREATED' || t.status === 'AUTHORIZED' || t.status === 'REDEEMED')
+  );
+  if (alreadyUsedTx) {
+    return res.status(200).json(alreadyUsedTx);
+  }
+
   const txId = `tx_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const txRef = `SC-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
@@ -2477,19 +3490,33 @@ app.post('/api/v1/withdrawals', requireRole(['OPERATOR', 'MANAGER']), (req: Auth
     branch_id,
     operator_id: operator.id,
     verification_session_id,
+    application_id: appRecord.id,
+    application_reference: appRecord.application_reference,
     amount: amt,
     status: 'CREATED',
     created_at: new Date().toISOString(),
   };
 
   transactions.set(txId, transaction);
+  appRecord.transaction_id = txId;
+  appRecord.transaction_reference = txRef;
+  appRecord.updated_at = new Date().toISOString();
+  void persistWithdrawalApplication(appRecord);
 
   recordAudit(
     'WITHDRAWAL_REQUEST_CREATED',
     operator.id,
     operator.role,
     'SUCCESS',
-    { transaction_id: txId, transaction_reference: txRef, amount: amt, customer_id, branch_id },
+    {
+      transaction_id: txId,
+      transaction_reference: txRef,
+      application_id: appRecord.id,
+      application_reference: appRecord.application_reference,
+      amount: amt,
+      customer_id,
+      branch_id,
+    },
     'REQUEST_INITIATED',
     txId
   );
@@ -2771,6 +3798,34 @@ app.post('/api/v1/withdrawals/:id/redeem', requireRole(['OPERATOR', 'MANAGER']),
 
   const remainingDaily = Math.max(0, effectiveLimit - getDailyUsage(customer.id));
 
+  if (tx.application_id) {
+    const appRecord = withdrawalApplications.get(tx.application_id);
+    if (appRecord) {
+      appRecord.status = 'COMPLETED';
+      appRecord.completed_at = tx.redeemed_at;
+      appRecord.updated_at = tx.redeemed_at;
+      void persistWithdrawalApplication(appRecord);
+
+      const notif = createAndBroadcastNotification({
+        target_scope: 'HOME_BRANCH',
+        target_branch_id: appRecord.home_branch_id,
+        target_bank_id: appRecord.home_bank_id,
+        event_type: 'WITHDRAWAL_DISPENSED',
+        title: 'Cross-Branch Cash Dispensed',
+        message: `${tx.transaction_reference} (${appRecord.application_reference}) redeemed at ${appRecord.visiting_branch_name} for ₹${tx.amount.toLocaleString('en-IN')}.`,
+        appRecord,
+        transaction_id: tx.id,
+        priority: 'NORMAL',
+      });
+
+      broadcastRealtimeEvent('transaction:updated', {
+        transaction: tx,
+        application: appRecord,
+        notification: notif,
+      });
+    }
+  }
+
   recordAudit(
     'WITHDRAWAL_REDEMPTION_SUCCESS',
     operator.id,
@@ -2778,6 +3833,7 @@ app.post('/api/v1/withdrawals/:id/redeem', requireRole(['OPERATOR', 'MANAGER']),
     'SUCCESS',
     {
       transaction_id: txId,
+      application_id: tx.application_id,
       amount: tx.amount,
       token_jti: tokenCheck.jti,
       remaining_balance: customer.available_balance,
@@ -3454,6 +4510,8 @@ app.post('/api/v1/dev/seed-test-fixtures', (req: Request, res: Response) => {
   customers = JSON.parse(JSON.stringify(FIXTURE_CUSTOMERS));
   operators = JSON.parse(JSON.stringify(FIXTURE_OPERATORS));
   verificationSessions.clear();
+  withdrawalApplications.clear();
+  branchNotifications = [];
   transactions.clear();
   authorizationTokens.clear();
   dailyUsageTracker.clear();
@@ -3467,6 +4525,8 @@ app.post('/api/v1/dev/seed-test-fixtures', (req: Request, res: Response) => {
     'FIXTURES_LOADED'
   );
 
+  broadcastRealtimeEvent('init_sync', { reset: true, with_fixtures: true });
+
   res.json({
     message: 'Synthetic test fixtures populated successfully',
     banks_count: banks.length,
@@ -3475,7 +4535,7 @@ app.post('/api/v1/dev/seed-test-fixtures', (req: Request, res: Response) => {
 });
 
 // Admin reset demo data: resets to clean state (zero banks & branches) unless fixtures explicitly requested
-app.post('/api/v1/admin/reset-data', (req: Request, res: Response) => {
+app.post('/api/v1/admin/reset-data', async (req: Request, res: Response) => {
   const operator = extractOperator(req);
   const withFixtures = req.query.fixtures === 'true' || req.body?.with_fixtures === true;
   if (withFixtures) {
@@ -3519,6 +4579,16 @@ app.post('/api/v1/admin/reset-data', (req: Request, res: Response) => {
         created_at: '2026-01-15T09:00:00Z',
       },
       {
+        id: 'mgr_mumbai_01',
+        username: 'mumbai_home_manager',
+        full_name: 'Rajeshwari Nair',
+        role: 'MANAGER',
+        branch_id: '',
+        bank_id: '',
+        status: 'ACTIVE',
+        created_at: '2026-01-15T09:00:00Z',
+      },
+      {
         id: 'aud_hq_01',
         username: 'security_auditor',
         full_name: 'Vikramaditya Rao',
@@ -3531,9 +4601,19 @@ app.post('/api/v1/admin/reset-data', (req: Request, res: Response) => {
   }
   customers = JSON.parse(JSON.stringify(FIXTURE_CUSTOMERS));
   verificationSessions.clear();
+  withdrawalApplications.clear();
+  branchNotifications = [];
   transactions.clear();
   authorizationTokens.clear();
   dailyUsageTracker.clear();
+
+  if (pgPool && pgAvailable) {
+    try {
+      await pgPool.query('TRUNCATE TABLE branch_notifications, withdrawal_application_decisions, withdrawal_applications');
+    } catch (e) {
+      console.error('Failed truncating postgres tables on reset:', e);
+    }
+  }
 
   recordAudit(
     'DATA_RESET',
@@ -3543,6 +4623,9 @@ app.post('/api/v1/admin/reset-data', (req: Request, res: Response) => {
     { with_fixtures: withFixtures },
     'RESET_COMPLETE'
   );
+
+  broadcastRealtimeEvent('init_sync', { reset: true, with_fixtures: withFixtures });
+
   res.json({
     message: withFixtures
       ? 'Synthetic test fixtures seeded successfully'
@@ -3555,6 +4638,8 @@ app.post('/api/v1/admin/reset-data', (req: Request, res: Response) => {
 // -------------------------------------------------------------
 async function startServer() {
   try {
+    await initPostgresPersistence();
+
     if (process.env.NODE_ENV === 'production') {
       const distPath = path.resolve(__dirname, 'dist');
       app.use(express.static(distPath));
@@ -3582,8 +4667,45 @@ async function startServer() {
       console.log(`SecureCross full-stack server running on http://0.0.0.0:${PORT} (PID: ${process.pid})`);
     });
 
+    const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+
+    server.on('upgrade', (request, socket, head) => {
+      const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      if (reqUrl.pathname === '/ws/notifications') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      }
+    });
+
+    wss.on('connection', (ws) => {
+      wsClients.add(ws);
+      try {
+        ws.send(
+          JSON.stringify({
+            type: 'init_sync',
+            data: { connected: true, transport: 'ws' },
+            timestamp: new Date().toISOString(),
+          })
+        );
+      } catch {
+        // ignore closed socket on initial handshake
+      }
+
+      ws.on('close', () => {
+        wsClients.delete(ws);
+      });
+      ws.on('error', () => {
+        wsClients.delete(ws);
+      });
+    });
+
     const shutdown = () => {
       console.log('Shutting down server...');
+      wss.close();
+      if (pgPool) {
+        void pgPool.end();
+      }
       server.close(() => {
         console.log('Server successfully closed.');
         process.exit(0);

@@ -3,10 +3,12 @@ SecureCross — FastAPI Authoritative Core Banking & Verification Backend
 Authoritative face detection, face-matching integration point, liveness detection,
 and cross-branch withdrawal verification lifecycle.
 """
-from fastapi import FastAPI, HTTPException, Header, status, Depends
+from fastapi import FastAPI, HTTPException, Header, status, Depends, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Set
+import asyncio
 import datetime
 import hmac
 import hashlib
@@ -85,6 +87,15 @@ def _default_operators() -> Dict[str, Dict[str, Any]]:
             "bank_id": "",
             "status": "ACTIVE",
         },
+        "mgr_mumbai_01": {
+            "id": "mgr_mumbai_01",
+            "username": "mumbai_home_manager",
+            "full_name": "Rajeshwari Nair",
+            "role": "MANAGER",
+            "branch_id": "",
+            "bank_id": "",
+            "status": "ACTIVE",
+        },
         "aud_hq_01": {
             "id": "aud_hq_01",
             "username": "security_auditor",
@@ -124,10 +135,32 @@ branches_store: Dict[str, Dict[str, Any]] = {}
 operators_store: Dict[str, Dict[str, Any]] = _default_operators()
 customers_store: List[Dict[str, Any]] = _default_customers()
 verification_sessions: Dict[str, Dict[str, Any]] = {}
+withdrawal_applications_store: Dict[str, Dict[str, Any]] = {}
+notifications_store: List[Dict[str, Any]] = []
 transactions_store: Dict[str, Dict[str, Any]] = {}
 tokens_store: Dict[str, Dict[str, Any]] = {}
 daily_usage_store: Dict[str, float] = {}
 audit_events_store: List[Dict[str, Any]] = []
+ws_clients: Set[WebSocket] = set()
+sse_queues: Set[asyncio.Queue] = set()
+
+
+async def broadcast_realtime_event(event_name: str, payload: Dict[str, Any]) -> None:
+    message = json.dumps({"type": event_name, "data": payload, "timestamp": utc_now().isoformat()})
+    stale_ws: List[WebSocket] = []
+    for ws in list(ws_clients):
+        try:
+            await ws.send_text(message)
+        except Exception:
+            stale_ws.append(ws)
+    for ws in stale_ws:
+        ws_clients.discard(ws)
+
+    for q in list(sse_queues):
+        try:
+            q.put_nowait(message)
+        except Exception:
+            sse_queues.discard(q)
 
 
 def record_audit(
@@ -231,11 +264,29 @@ class HomeBranchVerifyRequest(BaseModel):
     simulate_invalid_payload: bool = False
 
 
+class CreateWithdrawalApplicationRequest(BaseModel):
+    verification_session_id: str
+    customer_id: str
+    visiting_branch_id: str
+    amount: float = Field(gt=0)
+    operator_notes: Optional[str] = None
+
+
+class HomeBranchDecisionRequest(BaseModel):
+    notes: Optional[str] = None
+    reason_code: Optional[str] = None
+
+
+class SwitchBranchRequest(BaseModel):
+    branch_id: str
+
+
 class CreateWithdrawalRequest(BaseModel):
     customer_id: str
     branch_id: str
     amount: float = Field(gt=0)
     verification_session_id: str
+    application_id: Optional[str] = None
 
 
 class RedeemWithdrawalRequest(BaseModel):
@@ -405,6 +456,20 @@ def login(body: LoginRequest):
         ):
             return {"access_token": f"sc_token_{op['id']}", "operator": op, "branch": branches_store.get(op["branch_id"])}
     raise HTTPException(status_code=401, detail="Invalid operator credentials")
+
+
+@app.post("/api/v1/auth/switch-branch")
+def switch_branch(body: SwitchBranchRequest, op: Dict[str, Any] = Depends(require_operator)):
+    if body.branch_id == "":
+        op["branch_id"] = ""
+        op["bank_id"] = ""
+        return {"operator": op, "branch": None}
+    branch = branches_store.get(body.branch_id)
+    if not branch or branch.get("status") != "ACTIVE":
+        raise HTTPException(status_code=404, detail="Target branch not found or inactive")
+    op["branch_id"] = branch["id"]
+    op["bank_id"] = branch.get("bank_id", "")
+    return {"operator": op, "branch": branch}
 
 
 @app.get("/api/v1/banks")
@@ -716,6 +781,475 @@ def get_verification_session(session_id: str, op: Dict[str, Any] = Depends(requi
     return session
 
 
+@app.post("/api/v1/home-branch/verify")
+def verify_home_branch(body: HomeBranchVerifyRequest, op: Dict[str, Any] = Depends(require_operator)):
+    if body.simulate_invalid_payload:
+        raise HTTPException(status_code=502, detail="Home-branch response failed schema validation")
+    customer = next((c for c in customers_store if c["id"] == body.customer_id), None)
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found in home branch registry")
+    if body.simulate_timeout:
+        raise HTTPException(status_code=504, detail="Simulated timeout contacting registered home branch")
+    if body.simulate_down:
+        raise HTTPException(status_code=503, detail="Home branch core banking switch unavailable")
+
+    home_branch = branches_store.get(customer["home_branch_id"]) or {
+        "id": customer["home_branch_id"],
+        "branch_code": customer["home_branch_id"].upper(),
+        "name": customer.get("home_branch_name", "Registered Home Branch"),
+        "location": "India",
+        "status": "ACTIVE",
+        "is_home_eligible": True,
+    }
+    used_today = daily_usage_store.get(customer["id"], 0.0)
+    eff_limit = min(customer["daily_withdrawal_limit"], DAILY_LIMIT_MAX)
+    remaining = max(0.0, eff_limit - used_today)
+    is_eligible = customer["account_status"] == "ACTIVE"
+    return {
+        "success": True,
+        "home_branch": home_branch,
+        "customer_id": customer["id"],
+        "customer_reference": customer["customer_reference"],
+        "account_status": customer["account_status"],
+        "is_eligible": is_eligible,
+        "available_balance": customer["available_balance"],
+        "daily_limit": eff_limit,
+        "remaining_daily_allowance": remaining,
+        "cross_branch_authorization_granted": is_eligible,
+        "simulated_switch_latency_ms": 120,
+        "timestamp": utc_now().isoformat(),
+    }
+
+
+def _create_notification(
+    target_scope: str,
+    target_branch_id: str,
+    target_bank_id: Optional[str],
+    event_type: str,
+    title: str,
+    message: str,
+    app_record: Dict[str, Any],
+    transaction_id: Optional[str] = None,
+    priority: str = "HIGH",
+) -> Dict[str, Any]:
+    notif = {
+        "id": f"notif_{uuid.uuid4().hex[:12]}",
+        "target_scope": target_scope,
+        "target_branch_id": target_branch_id,
+        "target_bank_id": target_bank_id,
+        "event_type": event_type,
+        "title": title,
+        "message": message,
+        "application_id": app_record["id"],
+        "application_reference": app_record["application_reference"],
+        "transaction_id": transaction_id,
+        "customer_id": app_record["customer_id"],
+        "customer_name": app_record["customer_name"],
+        "amount": app_record["amount"],
+        "visiting_branch_id": app_record["visiting_branch_id"],
+        "visiting_branch_name": app_record["visiting_branch_name"],
+        "home_branch_id": app_record["home_branch_id"],
+        "home_branch_name": app_record["home_branch_name"],
+        "status": "UNREAD",
+        "priority": priority,
+        "created_at": utc_now().isoformat(),
+    }
+    notifications_store.insert(0, notif)
+    return notif
+
+
+@app.post("/api/v1/withdrawal-applications", status_code=status.HTTP_201_CREATED)
+async def submit_withdrawal_application(
+    body: CreateWithdrawalApplicationRequest,
+    op: Dict[str, Any] = Depends(require_roles(["OPERATOR", "MANAGER"])),
+):
+    session = verification_sessions.get(body.verification_session_id)
+    if (
+        not session
+        or session["overall_result"] != "VERIFIED"
+        or session.get("customer_id") != body.customer_id
+        or session["branch_id"] != body.visiting_branch_id
+    ):
+        raise HTTPException(status_code=403, detail="Biometric verification session invalid or mismatched")
+
+    visiting_branch = branches_store.get(body.visiting_branch_id)
+    if not visiting_branch or visiting_branch.get("status") != "ACTIVE":
+        raise HTTPException(status_code=404, detail="Visiting branch not found or inactive")
+
+    customer = next((c for c in customers_store if c["id"] == body.customer_id), None)
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found")
+
+    if customer["home_branch_id"] == body.visiting_branch_id:
+        raise HTTPException(status_code=400, detail="Visiting branch must differ from registered home branch")
+
+    if customer["account_status"] != "ACTIVE":
+        raise HTTPException(status_code=403, detail="Customer account is not active")
+
+    existing = next(
+        (
+            a
+            for a in withdrawal_applications_store.values()
+            if a["verification_session_id"] == body.verification_session_id
+            and a["status"] in ("PENDING_HOME_BRANCH_APPROVAL", "APPROVED")
+        ),
+        None,
+    )
+    if existing:
+        return existing
+
+    home_branch = branches_store.get(customer["home_branch_id"])
+    home_bank = banks_store.get(customer.get("home_bank_id") or "")
+    visiting_bank = banks_store.get(visiting_branch.get("bank_id") or "")
+    used_today = daily_usage_store.get(customer["id"], 0.0)
+    eff_limit = min(customer["daily_withdrawal_limit"], DAILY_LIMIT_MAX)
+    remaining = max(0.0, eff_limit - used_today)
+    if body.amount > customer["available_balance"] or body.amount > remaining:
+        raise HTTPException(status_code=400, detail="Requested amount exceeds available balance or daily allowance")
+
+    now = utc_now()
+    app_id = f"wa_{uuid.uuid4().hex[:12]}"
+    app_ref = f"WA-{uuid.uuid4().hex[:6].upper()}"
+    app_record = {
+        "id": app_id,
+        "application_reference": app_ref,
+        "customer_id": customer["id"],
+        "customer_name": customer["full_name"],
+        "customer_reference": customer["customer_reference"],
+        "synthetic_pan": customer["synthetic_pan"],
+        "home_bank_id": customer.get("home_bank_id"),
+        "home_bank_name": (home_bank["legal_name"] if home_bank else customer.get("home_bank_name", "Home Financial Institution")),
+        "home_branch_id": customer["home_branch_id"],
+        "home_branch_name": (home_branch["name"] if home_branch else customer.get("home_branch_name", "Registered Home Branch")),
+        "home_branch_code": (home_branch["branch_code"] if home_branch else customer["home_branch_id"].upper()),
+        "visiting_bank_id": visiting_branch.get("bank_id"),
+        "visiting_bank_name": (visiting_bank["legal_name"] if visiting_bank else visiting_branch.get("bank_name", "Visiting Bank")),
+        "visiting_branch_id": visiting_branch["id"],
+        "visiting_branch_name": visiting_branch["name"],
+        "visiting_branch_code": visiting_branch["branch_code"],
+        "submitted_by_operator_id": op["id"],
+        "submitted_by_operator_name": op.get("full_name", op["username"]),
+        "submitted_by_role": op["role"],
+        "verification_session_id": body.verification_session_id,
+        "amount": float(body.amount),
+        "currency": "INR",
+        "biometric_summary": {
+            "face_status": session["face_result"]["status"],
+            "face_confidence": session["face_result"]["confidence_score"],
+            "liveness_status": session["face_result"]["liveness_status"],
+            "liveness_score": session["face_result"]["liveness_score"],
+            "secondary_modality": session["additional_biometric_result"]["modality"],
+            "secondary_status": session["additional_biometric_result"]["status"],
+            "secondary_confidence": session["additional_biometric_result"]["confidence_score"],
+            "overall_result": session["overall_result"],
+            "is_simulated": True,
+        },
+        "account_snapshot": {
+            "account_status": customer["account_status"],
+            "available_balance": customer["available_balance"],
+            "daily_limit": eff_limit,
+            "remaining_daily_allowance": remaining,
+        },
+        "operator_notes": body.operator_notes or "",
+        "status": "PENDING_HOME_BRANCH_APPROVAL",
+        "decisions": [],
+        "created_at": now.isoformat(),
+        "updated_at": now.isoformat(),
+        "expires_at": (now + datetime.timedelta(minutes=15)).isoformat(),
+    }
+    withdrawal_applications_store[app_id] = app_record
+
+    notif = _create_notification(
+        target_scope="HOME_BRANCH",
+        target_branch_id=customer["home_branch_id"],
+        target_bank_id=customer.get("home_bank_id"),
+        event_type="WITHDRAWAL_APPLICATION_SUBMITTED",
+        title="New Cross-Branch Withdrawal Application",
+        message=f"{customer['full_name']} requested ₹{body.amount:,.0f} at {visiting_branch['name']}.",
+        app_record=app_record,
+        priority="HIGH",
+    )
+    record_audit(
+        "WITHDRAWAL_APPLICATION_SUBMITTED",
+        op["id"],
+        op["role"],
+        "SUCCESS",
+        {"application_id": app_id, "home_branch_id": customer["home_branch_id"], "visiting_branch_id": visiting_branch["id"], "amount": body.amount},
+        "AWAITING_HOME_BRANCH_APPROVAL",
+    )
+    await broadcast_realtime_event("withdrawal_application:submitted", {"application": app_record, "notification": notif})
+    return app_record
+
+
+@app.get("/api/v1/withdrawal-applications")
+def list_withdrawal_applications(
+    status_filter: Optional[str] = None,
+    op: Dict[str, Any] = Depends(require_operator),
+):
+    apps = list(withdrawal_applications_store.values())
+    if op["branch_id"] and op["role"] != "AUDITOR":
+        apps = [a for a in apps if a["visiting_branch_id"] == op["branch_id"] or a["home_branch_id"] == op["branch_id"]]
+    if status_filter and status_filter != "ALL":
+        apps = [a for a in apps if a["status"] == status_filter]
+    apps.sort(key=lambda a: a["created_at"], reverse=True)
+    return {"applications": apps}
+
+
+@app.get("/api/v1/withdrawal-applications/{app_id}")
+def get_withdrawal_application(app_id: str, op: Dict[str, Any] = Depends(require_operator)):
+    app_record = withdrawal_applications_store.get(app_id)
+    if not app_record:
+        raise HTTPException(status_code=404, detail="Withdrawal application not found")
+    return app_record
+
+
+@app.get("/api/v1/home-branch/applications")
+def list_home_branch_applications(
+    status: Optional[str] = None,
+    home_branch_id: Optional[str] = None,
+    op: Dict[str, Any] = Depends(require_operator),
+):
+    apps = list(withdrawal_applications_store.values())
+    if op["branch_id"] and op["role"] != "AUDITOR":
+        apps = [a for a in apps if a["home_branch_id"] == op["branch_id"]]
+    elif home_branch_id and home_branch_id != "ALL":
+        apps = [a for a in apps if a["home_branch_id"] == home_branch_id]
+    if status and status != "ALL":
+        apps = [a for a in apps if a["status"] == status]
+    apps.sort(key=lambda a: a["created_at"], reverse=True)
+    return {"applications": apps}
+
+
+def _validate_home_branch_reviewer(app_record: Dict[str, Any], op: Dict[str, Any]) -> None:
+    if op["branch_id"] and op["branch_id"] == app_record["visiting_branch_id"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Visiting branch cannot self-approve its own withdrawal application",
+        )
+    if op["branch_id"] and op["branch_id"] != app_record["home_branch_id"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the customer's registered Home Branch Manager can decide this application",
+        )
+
+
+@app.post("/api/v1/home-branch/applications/{app_id}/approve")
+async def approve_home_branch_application(
+    app_id: str,
+    body: HomeBranchDecisionRequest = HomeBranchDecisionRequest(),
+    op: Dict[str, Any] = Depends(require_roles(["MANAGER"])),
+):
+    app_record = withdrawal_applications_store.get(app_id)
+    if not app_record:
+        raise HTTPException(status_code=404, detail="Withdrawal application not found")
+    _validate_home_branch_reviewer(app_record, op)
+
+    if app_record["status"] != "PENDING_HOME_BRANCH_APPROVAL":
+        raise HTTPException(status_code=409, detail=f"Application already finalized in status '{app_record['status']}'")
+    if utc_now() > datetime.datetime.fromisoformat(app_record["expires_at"]):
+        app_record["status"] = "EXPIRED"
+        raise HTTPException(status_code=400, detail="Withdrawal application has expired")
+
+    customer = next((c for c in customers_store if c["id"] == app_record["customer_id"]), None)
+    if not customer or customer["account_status"] != "ACTIVE":
+        raise HTTPException(status_code=403, detail="Customer account is no longer active")
+    used_today = daily_usage_store.get(customer["id"], 0.0)
+    eff_limit = min(customer["daily_withdrawal_limit"], DAILY_LIMIT_MAX)
+    if app_record["amount"] > customer["available_balance"] or used_today + app_record["amount"] > eff_limit:
+        raise HTTPException(status_code=400, detail="Insufficient balance or daily allowance at Home Branch approval check")
+
+    now_iso = utc_now().isoformat()
+    decision = {
+        "id": f"wad_{uuid.uuid4().hex[:10]}",
+        "application_id": app_id,
+        "previous_status": app_record["status"],
+        "new_status": "APPROVED",
+        "reviewer_id": op["id"],
+        "reviewer_name": op.get("full_name", op["username"]),
+        "reviewer_role": op["role"],
+        "reviewer_branch_id": op["branch_id"] or app_record["home_branch_id"],
+        "notes": body.notes or "Approved by Home Branch Manager after identity & account verification.",
+        "reason_code": body.reason_code or "HOME_BRANCH_APPROVED",
+        "created_at": now_iso,
+    }
+    app_record["status"] = "APPROVED"
+    app_record["reviewed_by_operator_id"] = op["id"]
+    app_record["reviewed_by_operator_name"] = op.get("full_name", op["username"])
+    app_record["reviewed_by_role"] = op["role"]
+    app_record["decision_notes"] = decision["notes"]
+    app_record["decided_at"] = now_iso
+    app_record["updated_at"] = now_iso
+    app_record["decisions"].insert(0, decision)
+
+    notif = _create_notification(
+        target_scope="VISITING_BRANCH",
+        target_branch_id=app_record["visiting_branch_id"],
+        target_bank_id=app_record.get("visiting_bank_id"),
+        event_type="WITHDRAWAL_APPLICATION_APPROVED",
+        title="Home Branch Approved Withdrawal",
+        message=f"{app_record['home_branch_name']} approved {app_record['application_reference']} for ₹{app_record['amount']:,.0f}.",
+        app_record=app_record,
+        priority="HIGH",
+    )
+    record_audit(
+        "HOME_BRANCH_APPLICATION_APPROVED",
+        op["id"],
+        op["role"],
+        "SUCCESS",
+        {"application_id": app_id, "home_branch_id": app_record["home_branch_id"], "visiting_branch_id": app_record["visiting_branch_id"]},
+        "HOME_BRANCH_APPROVED",
+    )
+    await broadcast_realtime_event("withdrawal_application:decided", {"application": app_record, "notification": notif})
+    return {"application": app_record, "decision": decision}
+
+
+@app.post("/api/v1/home-branch/applications/{app_id}/reject")
+async def reject_home_branch_application(
+    app_id: str,
+    body: HomeBranchDecisionRequest = HomeBranchDecisionRequest(),
+    op: Dict[str, Any] = Depends(require_roles(["MANAGER"])),
+):
+    app_record = withdrawal_applications_store.get(app_id)
+    if not app_record:
+        raise HTTPException(status_code=404, detail="Withdrawal application not found")
+    _validate_home_branch_reviewer(app_record, op)
+
+    if app_record["status"] != "PENDING_HOME_BRANCH_APPROVAL":
+        raise HTTPException(status_code=409, detail=f"Application already finalized in status '{app_record['status']}'")
+
+    now_iso = utc_now().isoformat()
+    reason_code = body.reason_code or "HOME_BRANCH_REJECTED"
+    notes = body.notes or "Application declined by registered Home Branch."
+    decision = {
+        "id": f"wad_{uuid.uuid4().hex[:10]}",
+        "application_id": app_id,
+        "previous_status": app_record["status"],
+        "new_status": "REJECTED",
+        "reviewer_id": op["id"],
+        "reviewer_name": op.get("full_name", op["username"]),
+        "reviewer_role": op["role"],
+        "reviewer_branch_id": op["branch_id"] or app_record["home_branch_id"],
+        "notes": notes,
+        "reason_code": reason_code,
+        "created_at": now_iso,
+    }
+    app_record["status"] = "REJECTED"
+    app_record["reviewed_by_operator_id"] = op["id"]
+    app_record["reviewed_by_operator_name"] = op.get("full_name", op["username"])
+    app_record["reviewed_by_role"] = op["role"]
+    app_record["decision_notes"] = notes
+    app_record["rejection_reason_code"] = reason_code
+    app_record["decided_at"] = now_iso
+    app_record["updated_at"] = now_iso
+    app_record["decisions"].insert(0, decision)
+
+    notif = _create_notification(
+        target_scope="VISITING_BRANCH",
+        target_branch_id=app_record["visiting_branch_id"],
+        target_bank_id=app_record.get("visiting_bank_id"),
+        event_type="WITHDRAWAL_APPLICATION_REJECTED",
+        title="Home Branch Rejected Withdrawal",
+        message=f"{app_record['home_branch_name']} declined {app_record['application_reference']}: {notes}",
+        app_record=app_record,
+        priority="HIGH",
+    )
+    record_audit(
+        "HOME_BRANCH_APPLICATION_REJECTED",
+        op["id"],
+        op["role"],
+        "DENIED",
+        {"application_id": app_id, "reason_code": reason_code},
+        reason_code,
+    )
+    await broadcast_realtime_event("withdrawal_application:decided", {"application": app_record, "notification": notif})
+    return {"application": app_record, "decision": decision}
+
+
+@app.get("/api/v1/notifications")
+def list_notifications(op: Dict[str, Any] = Depends(require_operator)):
+    scoped = notifications_store
+    if op["branch_id"] and op["role"] != "AUDITOR":
+        scoped = [n for n in notifications_store if n["target_branch_id"] == op["branch_id"]]
+    unread = [n for n in scoped if n["status"] == "UNREAD"]
+    home_unread = [n for n in unread if n["target_scope"] == "HOME_BRANCH"]
+    visiting_unread = [n for n in unread if n["target_scope"] == "VISITING_BRANCH"]
+    pending_apps = [
+        a
+        for a in withdrawal_applications_store.values()
+        if a["status"] == "PENDING_HOME_BRANCH_APPROVAL"
+        and (not op["branch_id"] or op["role"] == "AUDITOR" or a["home_branch_id"] == op["branch_id"])
+    ]
+    return {
+        "notifications": scoped,
+        "unread_count": len(unread),
+        "home_branch_unread_count": len(home_unread),
+        "visiting_branch_unread_count": len(visiting_unread),
+        "pending_home_branch_applications_count": len(pending_apps),
+    }
+
+
+@app.post("/api/v1/notifications/{notif_id}/read")
+async def mark_notification_read(notif_id: str, op: Dict[str, Any] = Depends(require_operator)):
+    notif = next((n for n in notifications_store if n["id"] == notif_id), None)
+    if not notif:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    notif["status"] = "READ"
+    notif["read_at"] = utc_now().isoformat()
+    notif["read_by_operator_id"] = op["id"]
+    await broadcast_realtime_event("notification:read", {"notification_id": notif_id})
+    return notif
+
+
+@app.post("/api/v1/notifications/read-all")
+async def mark_all_notifications_read(op: Dict[str, Any] = Depends(require_operator)):
+    now_iso = utc_now().isoformat()
+    count = 0
+    for n in notifications_store:
+        if n["status"] == "UNREAD" and (not op["branch_id"] or op["role"] == "AUDITOR" or n["target_branch_id"] == op["branch_id"]):
+            n["status"] = "READ"
+            n["read_at"] = now_iso
+            n["read_by_operator_id"] = op["id"]
+            count += 1
+    await broadcast_realtime_event("notification:read", {"all": True})
+    return {"marked_read": count}
+
+
+@app.websocket("/ws/notifications")
+async def notifications_ws(websocket: WebSocket):
+    await websocket.accept()
+    ws_clients.add(websocket)
+    try:
+        await websocket.send_text(json.dumps({"type": "init_sync", "data": {"connected": True}}))
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ws_clients.discard(websocket)
+    except Exception:
+        ws_clients.discard(websocket)
+
+
+@app.get("/api/v1/notifications/stream")
+async def notifications_sse(request: Request):
+    q: asyncio.Queue = asyncio.Queue()
+    sse_queues.add(q)
+
+    async def event_generator():
+        try:
+            yield f"data: {json.dumps({'type': 'init_sync', 'data': {'connected': True}})}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=15.0)
+                    yield f"data: {msg}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+        finally:
+            sse_queues.discard(q)
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
 @app.post("/api/v1/withdrawals", status_code=status.HTTP_201_CREATED)
 def create_withdrawal(body: CreateWithdrawalRequest, op: Dict[str, Any] = Depends(require_roles(["OPERATOR", "MANAGER"]))):
     branch = branches_store.get(body.branch_id)
@@ -736,6 +1270,20 @@ def create_withdrawal(body: CreateWithdrawalRequest, op: Dict[str, Any] = Depend
     ):
         raise HTTPException(status_code=403, detail="Biometric verification session invalid or mismatched")
 
+    if not body.application_id:
+        raise HTTPException(status_code=403, detail="Approved Home Branch application_id is required before authorization")
+
+    app_record = withdrawal_applications_store.get(body.application_id)
+    if (
+        not app_record
+        or app_record["status"] != "APPROVED"
+        or app_record["customer_id"] != customer["id"]
+        or app_record["visiting_branch_id"] != body.branch_id
+        or float(app_record["amount"]) != float(body.amount)
+        or app_record["verification_session_id"] != body.verification_session_id
+    ):
+        raise HTTPException(status_code=403, detail="Home Branch approval missing, unapproved, or mismatched")
+
     tx_id = f"tx_{uuid.uuid4().hex[:12]}"
     tx = {
         "id": tx_id,
@@ -744,11 +1292,15 @@ def create_withdrawal(body: CreateWithdrawalRequest, op: Dict[str, Any] = Depend
         "branch_id": body.branch_id,
         "operator_id": op["id"],
         "verification_session_id": body.verification_session_id,
+        "application_id": app_record["id"],
+        "application_reference": app_record["application_reference"],
         "amount": body.amount,
         "status": "CREATED",
         "created_at": utc_now().isoformat(),
     }
     transactions_store[tx_id] = tx
+    app_record["transaction_id"] = tx_id
+    app_record["transaction_reference"] = tx["transaction_reference"]
     return tx
 
 
@@ -779,7 +1331,7 @@ def authorize_withdrawal(tx_id: str, op: Dict[str, Any] = Depends(require_roles(
 
 
 @app.post("/api/v1/withdrawals/{tx_id}/redeem")
-def redeem_withdrawal(tx_id: str, body: RedeemWithdrawalRequest, op: Dict[str, Any] = Depends(require_roles(["OPERATOR", "MANAGER"]))):
+async def redeem_withdrawal(tx_id: str, body: RedeemWithdrawalRequest, op: Dict[str, Any] = Depends(require_roles(["OPERATOR", "MANAGER"]))):
     tx = transactions_store.get(tx_id)
     if not tx:
         raise HTTPException(status_code=404, detail="Transaction not found")
@@ -815,11 +1367,30 @@ def redeem_withdrawal(tx_id: str, body: RedeemWithdrawalRequest, op: Dict[str, A
     if not customer:
         raise HTTPException(status_code=404, detail="Customer not found")
 
+    now_iso = utc_now().isoformat()
     customer["available_balance"] -= tx["amount"]
     daily_usage_store[customer["id"]] = daily_usage_store.get(customer["id"], 0.0) + tx["amount"]
     record["status"] = "REDEEMED"
     tx["status"] = "REDEEMED"
-    tx["redeemed_at"] = utc_now().isoformat()
+    tx["redeemed_at"] = now_iso
+
+    if tx.get("application_id") and tx["application_id"] in withdrawal_applications_store:
+        app_record = withdrawal_applications_store[tx["application_id"]]
+        app_record["status"] = "COMPLETED"
+        app_record["completed_at"] = now_iso
+        app_record["updated_at"] = now_iso
+        notif = _create_notification(
+            target_scope="HOME_BRANCH",
+            target_branch_id=app_record["home_branch_id"],
+            target_bank_id=app_record.get("home_bank_id"),
+            event_type="WITHDRAWAL_DISPENSED",
+            title="Cross-Branch Cash Dispensed",
+            message=f"Withdrawal {tx['transaction_reference']} ({app_record['application_reference']}) redeemed at {app_record['visiting_branch_name']} for ₹{tx['amount']:,.0f}.",
+            app_record=app_record,
+            transaction_id=tx["id"],
+            priority="NORMAL",
+        )
+        await broadcast_realtime_event("transaction:updated", {"transaction": tx, "application": app_record, "notification": notif})
 
     eff_limit = min(customer["daily_withdrawal_limit"], DAILY_LIMIT_MAX)
     return {
