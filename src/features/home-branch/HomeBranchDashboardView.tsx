@@ -48,7 +48,8 @@ export const HomeBranchDashboardView: React.FC<HomeBranchDashboardViewProps> = (
   onViewAudit,
 }) => {
   const { operator, branch, switchRole, switchBranch } = useAuth();
-  const { notifications, lastEvent, markRead, refreshNotifications } = useNotifications();
+  const { notifications, lastEvent, markRead, refreshNotifications, connectionStatus, reconnectRealtime } =
+    useNotifications();
 
   const [applications, setApplications] = useState<WithdrawalApplication[]>([]);
   const [branches, setBranches] = useState<Branch[]>([]);
@@ -128,12 +129,17 @@ export const HomeBranchDashboardView: React.FC<HomeBranchDashboardViewProps> = (
 
   const handleReject = async () => {
     if (!selectedApp) return;
+    const trimmedNotes = decisionNotes.trim();
+    if (trimmedNotes.length < 3) {
+      setDecisionError('A rejection reason (minimum 3 characters) is required before declining an application.');
+      return;
+    }
     setSubmittingDecision(true);
     setDecisionError(null);
     setDecisionSuccess(null);
     try {
       const res = await api.rejectHomeBranchApplication(selectedApp.id, {
-        notes: decisionNotes.trim() || 'Declined by registered Home Branch Manager.',
+        notes: trimmedNotes,
         reason_code: rejectionReasonCode,
       });
       setSelectedApp(res.application);
@@ -201,6 +207,39 @@ export const HomeBranchDashboardView: React.FC<HomeBranchDashboardViewProps> = (
             <span>REGISTERED HOME BRANCH AUTHORIZATION DESK</span>
             <span className="text-slate-300">·</span>
             <span>RBAC &amp; SEGREGATION OF DUTIES ENFORCED</span>
+            <span className="text-slate-300">·</span>
+            <span
+              className={`inline-flex items-center gap-1 font-mono text-[10px] px-2 py-0.5 rounded border ${
+                connectionStatus === 'connected'
+                  ? 'bg-green-50 border-green-200 text-[#16A34A]'
+                  : connectionStatus === 'polling'
+                  ? 'bg-amber-50 border-amber-200 text-[#D97706]'
+                  : connectionStatus === 'reconnecting' || connectionStatus === 'connecting'
+                  ? 'bg-[#EFF6FF] border-blue-200 text-[#2563EB]'
+                  : 'bg-red-50 border-red-200 text-[#DC2626]'
+              }`}
+            >
+              {connectionStatus === 'connected'
+                ? 'LIVE · WS'
+                : connectionStatus === 'polling'
+                ? 'FALLBACK · POLLING'
+                : connectionStatus === 'reconnecting'
+                ? 'RECONNECTING WS'
+                : connectionStatus === 'connecting'
+                ? 'CONNECTING WS'
+                : connectionStatus === 'unauthorized'
+                ? 'WS AUTH REQUIRED'
+                : 'OFFLINE'}
+            </span>
+            {connectionStatus === 'polling' && (
+              <button
+                type="button"
+                onClick={reconnectRealtime}
+                className="text-[10px] font-semibold text-[#2563EB] hover:underline cursor-pointer"
+              >
+                Retry Live WS
+              </button>
+            )}
           </div>
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[#172554]">
             Home Branch Withdrawal Applications
@@ -840,13 +879,16 @@ export const HomeBranchDashboardView: React.FC<HomeBranchDashboardViewProps> = (
                   <>
                     <div>
                       <label className="block font-semibold text-[#172554] mb-1">
-                        Manager Review Notes (Optional for Approval / Recommended for Rejection)
+                        Manager Review Notes (Optional for Approval · Required for Rejection)
                       </label>
                       <textarea
                         rows={2}
                         value={decisionNotes}
-                        onChange={(e) => setDecisionNotes(e.target.value)}
-                        placeholder="Enter verification confirmation or reason for decision..."
+                        onChange={(e) => {
+                          setDecisionNotes(e.target.value);
+                          if (decisionError) setDecisionError(null);
+                        }}
+                        placeholder="Enter verification confirmation or mandatory rejection reason (min 3 characters)..."
                         className="w-full p-2.5 rounded-lg bg-white border border-[#E2E8F0] text-xs text-[#172554] focus:outline-none focus:border-[#2563EB]"
                       />
                     </div>

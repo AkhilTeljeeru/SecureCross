@@ -44,10 +44,13 @@ export const Header: React.FC<HeaderProps> = ({
     visitingBranchUnreadCount,
     pendingHomeBranchCount,
     toastNotification,
+    connectionStatus,
+    reconnectAttempts,
     dismissToast,
     refreshNotifications,
     markRead,
     markAllRead,
+    reconnectRealtime,
   } = useNotifications();
 
   const [resetting, setResetting] = useState(false);
@@ -288,12 +291,46 @@ export const Header: React.FC<HeaderProps> = ({
                 <div className="fixed sm:absolute right-2 sm:right-0 left-2 sm:left-auto mt-2 sm:w-96 bg-white border border-[#E2E8F0] rounded-xl shadow-xl z-50 overflow-hidden text-xs">
                   <div className="px-4 py-3 border-b border-[#E2E8F0] bg-[#F8FAFC] flex items-center justify-between gap-2">
                     <div>
-                      <p className="font-bold text-[#172554]">Registered Branch Notifications</p>
+                      <div className="flex items-center gap-2">
+                        <p className="font-bold text-[#172554]">Registered Branch Notifications</p>
+                        <span
+                          className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                            connectionStatus === 'connected'
+                              ? 'bg-green-50 border-green-200 text-[#16A34A]'
+                              : connectionStatus === 'polling'
+                              ? 'bg-amber-50 border-amber-200 text-[#D97706]'
+                              : connectionStatus === 'reconnecting' || connectionStatus === 'connecting'
+                              ? 'bg-[#EFF6FF] border-blue-200 text-[#2563EB]'
+                              : 'bg-red-50 border-red-200 text-[#DC2626]'
+                          }`}
+                        >
+                          {connectionStatus === 'connected'
+                            ? 'Live WS'
+                            : connectionStatus === 'polling'
+                            ? 'Polling'
+                            : connectionStatus === 'reconnecting'
+                            ? `Retry ${reconnectAttempts}`
+                            : connectionStatus === 'connecting'
+                            ? 'Connecting'
+                            : connectionStatus === 'unauthorized'
+                            ? 'Auth Req'
+                            : 'Offline'}
+                        </span>
+                      </div>
                       <p className="text-[11px] text-[#64748B]">
                         Home: {homeBranchUnreadCount} unread · Visiting: {visitingBranchUnreadCount} unread
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
+                      {connectionStatus === 'polling' && (
+                        <button
+                          type="button"
+                          onClick={reconnectRealtime}
+                          className="text-[11px] font-semibold text-[#2563EB] hover:underline cursor-pointer"
+                        >
+                          Retry WS
+                        </button>
+                      )}
                       {unreadCount > 0 && (
                         <button
                           type="button"

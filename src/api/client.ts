@@ -16,8 +16,18 @@ import {
   WithdrawalApplicationDecision,
   BranchNotification,
 } from './types';
+import { API_BASE_URL } from '../config/env';
 
-const BASE_URL = '/api/v1';
+const BASE_URL = API_BASE_URL;
+let inMemoryAccessToken: string | null = null;
+
+export function setAccessToken(token: string | null): void {
+  inMemoryAccessToken = token;
+}
+
+export function getAccessToken(): string | null {
+  return inMemoryAccessToken;
+}
 
 export class ApiError extends Error {
   status: number;
@@ -37,6 +47,9 @@ async function request<T>(
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
   headers.set('Content-Type', 'application/json');
+  if (inMemoryAccessToken) {
+    headers.set('Authorization', `Bearer ${inMemoryAccessToken}`);
+  }
   if (operatorId) {
     headers.set('x-operator-id', operatorId);
   } else {
@@ -65,10 +78,20 @@ async function request<T>(
 
 export const api = {
   // Auth
-  login: (username: string, role?: string) =>
-    request<{ access_token: string; operator: Operator; branch: Branch }>('/auth/login', {
+  login: async (username: string, role?: string) => {
+    const res = await request<{ access_token: string; operator: Operator; branch: Branch }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, role }),
+    });
+    if (res.access_token) {
+      setAccessToken(res.access_token);
+    }
+    return res;
+  },
+
+  createWsTicket: () =>
+    request<{ ticket: string; expires_at: string; expires_in_seconds: number }>('/auth/ws-ticket', {
+      method: 'POST',
     }),
 
   getCurrentOperator: () => request<{ operator: Operator; branch: Branch | null }>('/auth/me'),
@@ -79,7 +102,13 @@ export const api = {
       body: JSON.stringify({ branch_id: branchId }),
     }),
 
-  logout: () => request<{ message: string }>('/auth/logout', { method: 'POST' }),
+  logout: async () => {
+    try {
+      return await request<{ message: string }>('/auth/logout', { method: 'POST' });
+    } finally {
+      setAccessToken(null);
+    }
+  },
 
   // Branches & Customers
   getBranches: () => request<{ branches: Branch[] }>('/branches'),

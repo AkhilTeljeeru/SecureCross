@@ -48,9 +48,40 @@ app = FastAPI(
     openapi_url="/api/v1/openapi.json",
 )
 
+DEFAULT_ALLOWED_ORIGINS = [
+    "https://secure-cross.vercel.app",
+    "https://securecrosss.onrender.com",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
+
+def get_allowed_origins() -> List[str]:
+    origins = list(DEFAULT_ALLOWED_ORIGINS)
+    for raw_env in (os.getenv("APP_URL", ""), os.getenv("ALLOWED_ORIGINS", "")):
+        for item in raw_env.split(","):
+            cleaned = item.strip().rstrip("/")
+            if cleaned and "MY_APP_URL" not in cleaned and cleaned not in origins:
+                origins.append(cleaned)
+    return origins
+
+
+def is_origin_allowed(origin_header: Optional[str], request_host: Optional[str] = None) -> bool:
+    if not origin_header:
+        return True
+    normalized = origin_header.strip().rstrip("/")
+    if normalized in get_allowed_origins():
+        return True
+    if request_host and normalized in (f"https://{request_host}", f"http://{request_host}"):
+        return True
+    return False
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -59,6 +90,8 @@ app.add_middleware(
 SECRET_KEY = os.getenv("SECURECROSS_SECRET", "securecross-auth-secret-key-prod-simulation-2026")
 DAILY_LIMIT_MAX = float(os.getenv("SECURECROSS_DAILY_LIMIT", "50000.0"))
 TOKEN_TTL_SECONDS = int(os.getenv("SECURECROSS_TOKEN_TTL_SECONDS", "180"))
+SESSION_TOKEN_TTL_SECONDS = int(os.getenv("SECURECROSS_SESSION_TTL_SECONDS", "43200"))
+WS_TICKET_TTL_SECONDS = 60
 SIMILARITY_THRESHOLD = 0.80
 LIVENESS_THRESHOLD = 0.60
 
@@ -141,26 +174,61 @@ transactions_store: Dict[str, Dict[str, Any]] = {}
 tokens_store: Dict[str, Dict[str, Any]] = {}
 daily_usage_store: Dict[str, float] = {}
 audit_events_store: List[Dict[str, Any]] = []
-ws_clients: Set[WebSocket] = set()
-sse_queues: Set[asyncio.Queue] = set()
+ws_clients: Dict[WebSocket, Dict[str, Any]] = {}
+sse_queues: Dict[asyncio.Queue, str] = {}
+ws_tickets_store: Dict[str, Dict[str, Any]] = {}
+
+
+def is_operator_authorized_for_event(op: Optional[Dict[str, Any]], event_name: str, payload: Dict[str, Any]) -> bool:
+    if not op or op.get("status") != "ACTIVE":
+        return False
+    if event_name == "init_sync" or op.get("role") == "AUDITOR":
+        return True
+    branch_id = op.get("branch_id") or ""
+    if not branch_id:
+        return True
+    notif = payload.get("notification")
+    app_rec = payload.get("application")
+    tx = payload.get("transaction")
+    if event_name == "notification:created" and isinstance(notif, dict):
+        return notif.get("target_branch_id") == branch_id
+    if event_name == "notification:read":
+        if payload.get("target_branch_id"):
+            return payload.get("target_branch_id") == branch_id
+        if payload.get("operator_id"):
+            return payload.get("operator_id") == op.get("id")
+        return False
+    if isinstance(app_rec, dict):
+        return app_rec.get("home_branch_id") == branch_id or app_rec.get("visiting_branch_id") == branch_id
+    if isinstance(notif, dict):
+        return notif.get("target_branch_id") == branch_id
+    if isinstance(tx, dict):
+        return tx.get("branch_id") == branch_id
+    return False
 
 
 async def broadcast_realtime_event(event_name: str, payload: Dict[str, Any]) -> None:
     message = json.dumps({"type": event_name, "data": payload, "timestamp": utc_now().isoformat()})
     stale_ws: List[WebSocket] = []
-    for ws in list(ws_clients):
+    for ws, meta in list(ws_clients.items()):
+        op = operators_store.get(meta.get("operator_id", ""))
+        if not is_operator_authorized_for_event(op, event_name, payload):
+            continue
         try:
             await ws.send_text(message)
         except Exception:
             stale_ws.append(ws)
     for ws in stale_ws:
-        ws_clients.discard(ws)
+        ws_clients.pop(ws, None)
 
-    for q in list(sse_queues):
+    for q, op_id in list(sse_queues.items()):
+        op = operators_store.get(op_id)
+        if not is_operator_authorized_for_event(op, event_name, payload):
+            continue
         try:
             q.put_nowait(message)
         except Exception:
-            sse_queues.discard(q)
+            sse_queues.pop(q, None)
 
 
 def record_audit(
@@ -193,12 +261,81 @@ def record_audit(
     return ev
 
 
-def require_operator(x_operator_id: Optional[str] = Header(None)) -> Dict[str, Any]:
-    if not x_operator_id:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing x-operator-id header")
-    op = operators_store.get(x_operator_id)
-    if not op or op.get("status") != "ACTIVE":
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or inactive operator credentials")
+def issue_signed_operator_token(op: Dict[str, Any], token_type: str, ttl_seconds: int) -> Dict[str, str]:
+    jti = f"{'wst' if token_type == 'ws_ticket' else 'ses'}_{uuid.uuid4().hex[:16]}"
+    now = utc_now()
+    expires_at = now + datetime.timedelta(seconds=ttl_seconds)
+    payload = {
+        "jti": jti,
+        "sub": op["id"],
+        "role": op["role"],
+        "type": token_type,
+        "iat": int(now.timestamp()),
+        "exp": int(expires_at.timestamp()),
+        "iss": "securecross.auth.internal",
+    }
+    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = _b64url_encode(hmac.new(SECRET_KEY.encode("utf-8"), payload_b64.encode("utf-8"), hashlib.sha256).digest())
+    prefix = "SCWST" if token_type == "ws_ticket" else "SCAT"
+    if token_type == "ws_ticket":
+        now_ts = now.timestamp()
+        for k in [k for k, v in ws_tickets_store.items() if v["expires_ts"] <= now_ts or v["used"]]:
+            ws_tickets_store.pop(k, None)
+        ws_tickets_store[jti] = {"operator_id": op["id"], "expires_ts": expires_at.timestamp(), "used": False}
+    return {"token": f"{prefix}.{payload_b64}.{sig}", "expires_at": expires_at.isoformat()}
+
+
+def resolve_operator_from_token_or_id(token: Optional[str], operator_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    if token:
+        trimmed = token.strip()
+        parts = trimmed.split(".")
+        if len(parts) == 3 and parts[0] in ("SCAT", "SCWST"):
+            token_type = "ws_ticket" if parts[0] == "SCWST" else "session"
+            expected_sig = _b64url_encode(
+                hmac.new(SECRET_KEY.encode("utf-8"), parts[1].encode("utf-8"), hashlib.sha256).digest()
+            )
+            if not secrets.compare_digest(parts[2], expected_sig):
+                return None
+            try:
+                payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+            except Exception:
+                return None
+            if payload.get("type") != token_type or int(payload.get("exp", 0)) < int(utc_now().timestamp()):
+                return None
+            if token_type == "ws_ticket":
+                trec = ws_tickets_store.get(payload.get("jti", ""))
+                if not trec or trec["used"] or trec["operator_id"] != payload.get("sub"):
+                    return None
+                trec["used"] = True
+                ws_tickets_store.pop(payload.get("jti", ""), None)
+            op = operators_store.get(payload.get("sub", ""))
+            return op if op and op.get("status") == "ACTIVE" else None
+        if trimmed.startswith("sc_token_"):
+            op_id = trimmed[len("sc_token_") :]
+            op = operators_store.get(op_id)
+            return op if op and op.get("status") == "ACTIVE" else None
+        if trimmed.startswith("sc_dev_token_"):
+            raw = trimmed[len("sc_dev_token_") :]
+            op_id = raw.rsplit("_", 1)[0] if "_" in raw else raw
+            op = operators_store.get(op_id)
+            return op if op and op.get("status") == "ACTIVE" else None
+    if operator_id:
+        op = operators_store.get(operator_id.strip())
+        return op if op and op.get("status") == "ACTIVE" else None
+    return None
+
+
+def require_operator(
+    x_operator_id: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    bearer = authorization[len("Bearer ") :].strip() if authorization and authorization.startswith("Bearer ") else None
+    op = resolve_operator_from_token_or_id(bearer, x_operator_id)
+    if not op:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid operator credentials",
+        )
     return op
 
 
@@ -274,6 +411,7 @@ class CreateWithdrawalApplicationRequest(BaseModel):
 
 class HomeBranchDecisionRequest(BaseModel):
     notes: Optional[str] = None
+    reason: Optional[str] = None
     reason_code: Optional[str] = None
 
 
@@ -454,8 +592,25 @@ def login(body: LoginRequest):
         if op["status"] == "ACTIVE" and (
             (body.username and op["username"] == body.username) or (not body.username and body.role and op["role"] == body.role)
         ):
-            return {"access_token": f"sc_token_{op['id']}", "operator": op, "branch": branches_store.get(op["branch_id"])}
+            issued = issue_signed_operator_token(op, "session", SESSION_TOKEN_TTL_SECONDS)
+            return {
+                "access_token": issued["token"],
+                "token_type": "Bearer",
+                "expires_at": issued["expires_at"],
+                "operator": op,
+                "branch": branches_store.get(op["branch_id"]),
+            }
     raise HTTPException(status_code=401, detail="Invalid operator credentials")
+
+
+@app.post("/api/v1/auth/ws-ticket")
+def create_ws_ticket(op: Dict[str, Any] = Depends(require_operator)):
+    issued = issue_signed_operator_token(op, "ws_ticket", WS_TICKET_TTL_SECONDS)
+    return {
+        "ticket": issued["token"],
+        "expires_at": issued["expires_at"],
+        "expires_in_seconds": WS_TICKET_TTL_SECONDS,
+    }
 
 
 @app.post("/api/v1/auth/switch-branch")
@@ -1117,9 +1272,16 @@ async def reject_home_branch_application(
     if app_record["status"] != "PENDING_HOME_BRANCH_APPROVAL":
         raise HTTPException(status_code=409, detail=f"Application already finalized in status '{app_record['status']}'")
 
+    raw_reason = body.notes if body.notes is not None else (body.reason or "")
+    notes = raw_reason.strip()
+    if len(notes) < 3:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A clear rejection reason (minimum 3 characters) is required when declining a withdrawal application.",
+        )
+
     now_iso = utc_now().isoformat()
     reason_code = body.reason_code or "HOME_BRANCH_REJECTED"
-    notes = body.notes or "Application declined by registered Home Branch."
     decision = {
         "id": f"wad_{uuid.uuid4().hex[:10]}",
         "application_id": app_id,
@@ -1193,10 +1355,15 @@ async def mark_notification_read(notif_id: str, op: Dict[str, Any] = Depends(req
     notif = next((n for n in notifications_store if n["id"] == notif_id), None)
     if not notif:
         raise HTTPException(status_code=404, detail="Notification not found")
+    if op.get("branch_id") and op.get("role") != "AUDITOR" and notif.get("target_branch_id") != op.get("branch_id"):
+        raise HTTPException(status_code=403, detail="Forbidden: notification belongs to another branch")
     notif["status"] = "READ"
     notif["read_at"] = utc_now().isoformat()
     notif["read_by_operator_id"] = op["id"]
-    await broadcast_realtime_event("notification:read", {"notification_id": notif_id})
+    await broadcast_realtime_event(
+        "notification:read",
+        {"notification_id": notif_id, "target_branch_id": notif.get("target_branch_id")},
+    )
     return notif
 
 
@@ -1210,32 +1377,108 @@ async def mark_all_notifications_read(op: Dict[str, Any] = Depends(require_opera
             n["read_at"] = now_iso
             n["read_by_operator_id"] = op["id"]
             count += 1
-    await broadcast_realtime_event("notification:read", {"all": True})
+    await broadcast_realtime_event(
+        "notification:read",
+        {"all": True, "operator_id": op["id"], "target_branch_id": op.get("branch_id") or None},
+    )
     return {"marked_read": count}
 
 
 @app.websocket("/ws/notifications")
 async def notifications_ws(websocket: WebSocket):
+    origin = websocket.headers.get("origin")
+    host = websocket.headers.get("host")
+    if not is_origin_allowed(origin, host):
+        await websocket.close(code=4403, reason="Origin not allowed")
+        return
+
+    query_token = websocket.query_params.get("ticket") or websocket.query_params.get("token")
+    client_id = (websocket.query_params.get("client_id") or f"ws_{uuid.uuid4().hex[:8]}")[:64]
+    auth_header = websocket.headers.get("authorization")
+    bearer = auth_header[len("Bearer ") :].strip() if auth_header and auth_header.startswith("Bearer ") else None
+    header_op = websocket.headers.get("x-operator-id")
+
+    op = resolve_operator_from_token_or_id(query_token or bearer, header_op)
+    if (query_token or bearer or header_op) and not op:
+        await websocket.close(code=4401, reason="Invalid or expired credentials")
+        return
+
     await websocket.accept()
-    ws_clients.add(websocket)
+
     try:
-        await websocket.send_text(json.dumps({"type": "init_sync", "data": {"connected": True}}))
+        if not op:
+            try:
+                raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=3.0)
+                parsed_auth = json.loads(raw_auth)
+                if not isinstance(parsed_auth, dict) or parsed_auth.get("type") != "auth":
+                    await websocket.close(code=4401, reason="Authentication required")
+                    return
+                token_val = parsed_auth.get("ticket") or parsed_auth.get("token")
+                op = resolve_operator_from_token_or_id(token_val, None)
+                if not op:
+                    await websocket.close(code=4401, reason="Invalid or expired credentials")
+                    return
+                if isinstance(parsed_auth.get("client_id"), str) and parsed_auth["client_id"].strip():
+                    client_id = parsed_auth["client_id"].strip()[:64]
+            except Exception:
+                await websocket.close(code=4401, reason="Authentication required")
+                return
+
+        # Close duplicate socket for same (operator_id, client_id)
+        for existing_ws, meta in list(ws_clients.items()):
+            if meta.get("operator_id") == op["id"] and meta.get("client_id") == client_id and existing_ws is not websocket:
+                ws_clients.pop(existing_ws, None)
+                try:
+                    await existing_ws.close(code=1000, reason="Superseded by newer connection")
+                except Exception:
+                    pass
+
+        ws_clients[websocket] = {"operator_id": op["id"], "client_id": client_id}
+        await websocket.send_text(
+            json.dumps(
+                {
+                    "type": "init_sync",
+                    "data": {
+                        "connected": True,
+                        "transport": "ws",
+                        "operator_id": op["id"],
+                        "role": op["role"],
+                        "branch_id": op.get("branch_id") or None,
+                    },
+                    "timestamp": utc_now().isoformat(),
+                }
+            )
+        )
         while True:
-            await websocket.receive_text()
+            msg = await websocket.receive_text()
+            try:
+                parsed = json.loads(msg)
+                if isinstance(parsed, dict) and parsed.get("type") == "ping":
+                    await websocket.send_text(json.dumps({"type": "pong", "timestamp": utc_now().isoformat()}))
+            except Exception:
+                pass
     except WebSocketDisconnect:
-        ws_clients.discard(websocket)
+        ws_clients.pop(websocket, None)
     except Exception:
-        ws_clients.discard(websocket)
+        ws_clients.pop(websocket, None)
 
 
 @app.get("/api/v1/notifications/stream")
 async def notifications_sse(request: Request):
+    query_token = request.query_params.get("ticket") or request.query_params.get("token")
+    auth_header = request.headers.get("authorization")
+    bearer = auth_header[len("Bearer ") :].strip() if auth_header and auth_header.startswith("Bearer ") else None
+    header_op = request.headers.get("x-operator-id")
+    op = resolve_operator_from_token_or_id(query_token or bearer, header_op)
+    if not op:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required for stream")
+
     q: asyncio.Queue = asyncio.Queue()
-    sse_queues.add(q)
+    sse_queues[q] = op["id"]
 
     async def event_generator():
         try:
-            yield f"data: {json.dumps({'type': 'init_sync', 'data': {'connected': True}})}\n\n"
+            yield f"data: {json.dumps({'type': 'init_sync', 'data': {'connected': True, 'transport': 'sse', 'operator_id': op['id']}})}\n\n"
             while True:
                 if await request.is_disconnected():
                     break
@@ -1245,7 +1488,7 @@ async def notifications_sse(request: Request):
                 except asyncio.TimeoutError:
                     yield ": keep-alive\n\n"
         finally:
-            sse_queues.discard(q)
+            sse_queues.pop(q, None)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 

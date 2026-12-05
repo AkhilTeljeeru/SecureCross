@@ -33,6 +33,60 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // -------------------------------------------------------------
+// CORS Allowlist Configuration (Vercel + Render + Local Dev)
+// -------------------------------------------------------------
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://secure-cross.vercel.app',
+  'https://securecrosss.onrender.com',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+];
+
+function getAllowedOrigins(): Set<string> {
+  const allowed = new Set<string>(DEFAULT_ALLOWED_ORIGINS);
+  const envOrigins = [process.env.APP_URL, process.env.ALLOWED_ORIGINS]
+    .filter((v): v is string => Boolean(v && v.trim() && !v.includes('MY_APP_URL')))
+    .join(',');
+  for (const raw of envOrigins.split(',')) {
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    if (trimmed) allowed.add(trimmed);
+  }
+  return allowed;
+}
+
+function isOriginAllowed(originHeader?: string, requestHost?: string): boolean {
+  if (!originHeader) return true;
+  const normalized = originHeader.trim().replace(/\/+$/, '');
+  if (getAllowedOrigins().has(normalized)) return true;
+  if (requestHost) {
+    if (normalized === `https://${requestHost}` || normalized === `http://${requestHost}`) {
+      return true;
+    }
+  }
+  return false;
+}
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const origin = req.headers.origin;
+  if (origin && isOriginAllowed(origin, req.headers.host)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,x-operator-id');
+  }
+  if (req.method === 'OPTIONS') {
+    if (origin && !isOriginAllowed(origin, req.headers.host)) {
+      return res.status(403).json({ error: 'Origin not allowed by CORS policy' });
+    }
+    return res.status(204).end();
+  }
+  return next();
+});
+
+// -------------------------------------------------------------
 // Cryptographic Secret & Constants
 // -------------------------------------------------------------
 const AUTH_SECRET = process.env.SECURECROSS_SECRET || 'securecross-auth-secret-key-prod-simulation-2026';
@@ -40,6 +94,8 @@ const TOKEN_TTL_SECONDS = Math.max(10, Number(process.env.SECURECROSS_TOKEN_TTL_
 const DAILY_LIMIT_MAX = Math.max(1000, Number(process.env.SECURECROSS_DAILY_LIMIT) || 50000); // Configurable daily limit policy
 const RATE_LIMIT_WINDOW_MS = Math.max(1000, Number(process.env.SECURECROSS_RATE_LIMIT_WINDOW_MS) || 60000);
 const RATE_LIMIT_MAX_REQUESTS = Math.max(5, Number(process.env.SECURECROSS_RATE_LIMIT_MAX) || 60);
+const SESSION_TOKEN_TTL_SECONDS = Math.max(300, Number(process.env.SECURECROSS_SESSION_TTL_SECONDS) || 43200);
+const WS_TICKET_TTL_SECONDS = 60;
 
 // -------------------------------------------------------------
 // Multi-Bank & Directory Data Models (SecureCross V2.1 / V2.2)
@@ -897,8 +953,24 @@ let authorizationTokens: Map<string, AuthorizationTokenRecord> = new Map();
 let auditEvents: AuditEvent[] = [];
 
 // Real-time WebSocket & SSE connections + Optional PostgreSQL persistence
-const wsClients = new Set<WebSocket>();
-const sseClients = new Set<Response>();
+interface AuthenticatedWsClient {
+  ws: WebSocket;
+  operatorId: string;
+  clientId: string;
+  authenticated: boolean;
+  connectedAt: number;
+  lastPongAt: number;
+  authTimer?: ReturnType<typeof setTimeout>;
+}
+
+interface AuthenticatedSseClient {
+  res: Response;
+  operatorId: string;
+}
+
+const wsClients = new Set<AuthenticatedWsClient>();
+const sseClients = new Set<AuthenticatedSseClient>();
+const wsTickets = new Map<string, { operatorId: string; expiresAtMs: number; used: boolean }>();
 let pgPool: Pool | null = null;
 let pgAvailable = false;
 
@@ -1032,6 +1104,47 @@ async function persistBranchNotification(notif: BranchNotification): Promise<voi
   }
 }
 
+function isOperatorAuthorizedForRealtimeEvent(
+  op: Operator | undefined,
+  eventName: string,
+  data: Record<string, any>
+): boolean {
+  if (!op || op.status !== 'ACTIVE') return false;
+  if (eventName === 'init_sync') return true;
+  if (op.role === 'AUDITOR') return true;
+
+  const notif = data?.notification as BranchNotification | undefined;
+  const appRec = data?.application as WithdrawalApplication | undefined;
+  const tx = data?.transaction as Transaction | undefined;
+
+  if (!op.branch_id) {
+    return true;
+  }
+
+  if (eventName === 'notification:created' && notif) {
+    return notif.target_branch_id === op.branch_id;
+  }
+  if (eventName === 'notification:read') {
+    if (data?.target_branch_id) {
+      return data.target_branch_id === op.branch_id;
+    }
+    if (data?.operator_id) {
+      return data.operator_id === op.id;
+    }
+    return false;
+  }
+  if (appRec) {
+    return appRec.home_branch_id === op.branch_id || appRec.visiting_branch_id === op.branch_id;
+  }
+  if (notif) {
+    return notif.target_branch_id === op.branch_id;
+  }
+  if (tx) {
+    return tx.branch_id === op.branch_id;
+  }
+  return false;
+}
+
 function broadcastRealtimeEvent(eventName: string, data: Record<string, any>): void {
   const envelope = JSON.stringify({
     type: eventName,
@@ -1040,22 +1153,33 @@ function broadcastRealtimeEvent(eventName: string, data: Record<string, any>): v
   });
 
   for (const client of wsClients) {
-    if (client.readyState === WebSocket.OPEN) {
+    if (!client.authenticated) continue;
+    const op = operators.find((o) => o.id === client.operatorId);
+    if (!isOperatorAuthorizedForRealtimeEvent(op, eventName, data)) {
+      continue;
+    }
+    if (client.ws.readyState === WebSocket.OPEN) {
       try {
-        client.send(envelope);
+        client.ws.send(envelope);
       } catch {
+        if (client.authTimer) clearTimeout(client.authTimer);
         wsClients.delete(client);
       }
-    } else if (client.readyState === WebSocket.CLOSED || client.readyState === WebSocket.CLOSING) {
+    } else if (client.ws.readyState === WebSocket.CLOSED || client.ws.readyState === WebSocket.CLOSING) {
+      if (client.authTimer) clearTimeout(client.authTimer);
       wsClients.delete(client);
     }
   }
 
-  for (const sseRes of sseClients) {
+  for (const sseClient of sseClients) {
+    const op = operators.find((o) => o.id === sseClient.operatorId);
+    if (!isOperatorAuthorizedForRealtimeEvent(op, eventName, data)) {
+      continue;
+    }
     try {
-      sseRes.write(`data: ${envelope}\n\n`);
+      sseClient.res.write(`data: ${envelope}\n\n`);
     } catch {
-      sseClients.delete(sseRes);
+      sseClients.delete(sseClient);
     }
   }
 }
@@ -1330,17 +1454,130 @@ function verificationRateLimiter(req: Request, res: Response, next: NextFunction
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+function pruneExpiredWsTickets(): void {
+  const now = Date.now();
+  for (const [jti, rec] of wsTickets.entries()) {
+    if (rec.expiresAtMs <= now || rec.used) {
+      wsTickets.delete(jti);
+    }
+  }
+}
+
+function issueSignedOperatorToken(
+  operator: Operator,
+  tokenType: 'session' | 'ws_ticket',
+  ttlSeconds: number
+): { token: string; jti: string; expiresAt: string } {
+  const jti = `${tokenType === 'ws_ticket' ? 'wst' : 'ses'}_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
+  const issuedAtMs = Date.now();
+  const expiresAtMs = issuedAtMs + ttlSeconds * 1000;
+  const payload = {
+    jti,
+    sub: operator.id,
+    role: operator.role,
+    type: tokenType,
+    iat: Math.floor(issuedAtMs / 1000),
+    exp: Math.floor(expiresAtMs / 1000),
+    iss: 'securecross.auth.internal',
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const signature = crypto.createHmac('sha256', AUTH_SECRET).update(payloadB64).digest('base64url');
+  const prefix = tokenType === 'ws_ticket' ? 'SCWST' : 'SCAT';
+  if (tokenType === 'ws_ticket') {
+    pruneExpiredWsTickets();
+    wsTickets.set(jti, { operatorId: operator.id, expiresAtMs, used: false });
+  }
+  return {
+    token: `${prefix}.${payloadB64}.${signature}`,
+    jti,
+    expiresAt: new Date(expiresAtMs).toISOString(),
+  };
+}
+
+function verifySignedOperatorToken(
+  rawToken: string,
+  allowedTypes: Array<'session' | 'ws_ticket'>
+): { valid: boolean; operator?: Operator; reasonCode?: string } {
+  const trimmed = rawToken.trim();
+  const parts = trimmed.split('.');
+  if (parts.length !== 3) {
+    return { valid: false, reasonCode: 'MALFORMED_AUTH_TOKEN' };
+  }
+  const [prefix, payloadB64, signature] = parts;
+  const tokenType = prefix === 'SCWST' ? 'ws_ticket' : prefix === 'SCAT' ? 'session' : null;
+  if (!tokenType || !allowedTypes.includes(tokenType)) {
+    return { valid: false, reasonCode: 'UNEXPECTED_TOKEN_TYPE' };
+  }
+
+  const expectedSig = crypto.createHmac('sha256', AUTH_SECRET).update(payloadB64).digest('base64url');
+  const sigBuf = Buffer.from(signature);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return { valid: false, reasonCode: 'INVALID_TOKEN_SIGNATURE' };
+  }
+
+  let payload: any;
+  try {
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8'));
+  } catch {
+    return { valid: false, reasonCode: 'INVALID_TOKEN_PAYLOAD' };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!payload?.sub || !payload?.exp || Number(payload.exp) < nowSec || payload.type !== tokenType) {
+    return { valid: false, reasonCode: 'TOKEN_EXPIRED_OR_INVALID' };
+  }
+
+  if (tokenType === 'ws_ticket') {
+    const ticketRec = wsTickets.get(payload.jti);
+    if (!ticketRec || ticketRec.used || ticketRec.expiresAtMs < Date.now() || ticketRec.operatorId !== payload.sub) {
+      return { valid: false, reasonCode: 'WS_TICKET_INVALID_OR_REPLAYED' };
+    }
+    ticketRec.used = true;
+    wsTickets.delete(payload.jti);
+  }
+
+  const op = operators.find((o) => o.id === payload.sub && o.status === 'ACTIVE');
+  if (!op) {
+    return { valid: false, reasonCode: 'OPERATOR_NOT_FOUND_OR_INACTIVE' };
+  }
+  return { valid: true, operator: op };
+}
+
+function resolveOperatorFromTokenOrId(token?: string, operatorIdHeader?: string): Operator | null {
+  if (token) {
+    const trimmed = token.trim();
+    if (trimmed.startsWith('SCAT.') || trimmed.startsWith('SCWST.')) {
+      const verified = verifySignedOperatorToken(trimmed, ['session', 'ws_ticket']);
+      if (verified.valid && verified.operator) {
+        return verified.operator;
+      }
+      return null;
+    }
+    if (trimmed.startsWith('sc_dev_token_')) {
+      const raw = trimmed.slice('sc_dev_token_'.length);
+      const lastUnderscore = raw.lastIndexOf('_');
+      const opId = lastUnderscore > 0 ? raw.slice(0, lastUnderscore) : raw;
+      return operators.find((o) => o.id === opId && o.status === 'ACTIVE') || null;
+    }
+  }
+  if (operatorIdHeader) {
+    const headerOpId = operatorIdHeader.trim();
+    return operators.find((o) => o.id === headerOpId && o.status === 'ACTIVE') || null;
+  }
+  return null;
+}
+
 function resolveOperatorFromRequest(req: Request): Operator | null {
+  const authHeader = (req.headers.authorization as string | undefined)?.trim();
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice('Bearer '.length).trim();
+    const resolved = resolveOperatorFromTokenOrId(bearer, undefined);
+    if (resolved) return resolved;
+  }
   const headerOpId = (req.headers['x-operator-id'] as string | undefined)?.trim();
   if (headerOpId) {
     return operators.find((o) => o.id === headerOpId && o.status === 'ACTIVE') || null;
-  }
-  const authHeader = (req.headers.authorization as string | undefined)?.trim();
-  if (authHeader && authHeader.startsWith('Bearer sc_dev_token_')) {
-    const raw = authHeader.slice('Bearer sc_dev_token_'.length);
-    const lastUnderscore = raw.lastIndexOf('_');
-    const opId = lastUnderscore > 0 ? raw.slice(0, lastUnderscore) : raw;
-    return operators.find((o) => o.id === opId && o.status === 'ACTIVE') || null;
   }
   return null;
 }
@@ -1446,9 +1683,12 @@ app.post('/api/v1/auth/login', verificationRateLimiter, (req: Request, res: Resp
     'AUTH_OK'
   );
 
+  const issued = issueSignedOperatorToken(operator, 'session', SESSION_TOKEN_TTL_SECONDS);
+
   return res.json({
-    access_token: `sc_dev_token_${operator.id}_${Date.now()}`,
+    access_token: issued.token,
     token_type: 'Bearer',
+    expires_at: issued.expiresAt,
     operator: {
       id: operator.id,
       username: operator.username,
@@ -1458,6 +1698,16 @@ app.post('/api/v1/auth/login', verificationRateLimiter, (req: Request, res: Resp
       bank_id: operator.bank_id,
     },
     branch: branches.find((b) => b.id === operator.branch_id) || null,
+  });
+});
+
+app.post('/api/v1/auth/ws-ticket', requireOperator, (req: AuthenticatedRequest, res: Response) => {
+  const operator = req.operator!;
+  const issued = issueSignedOperatorToken(operator, 'ws_ticket', WS_TICKET_TTL_SECONDS);
+  res.json({
+    ticket: issued.token,
+    expires_at: issued.expiresAt,
+    expires_in_seconds: WS_TICKET_TTL_SECONDS,
   });
 });
 
@@ -3244,9 +3494,16 @@ app.post('/api/v1/home-branch/applications/:id/reject', requireRole(['MANAGER'])
     });
   }
 
-  const { notes, reason_code } = req.body || {};
+  const { notes, reason, reason_code } = req.body || {};
+  const rawReason = typeof notes === 'string' ? notes : typeof reason === 'string' ? reason : '';
+  const resolvedNotes = rawReason.trim();
+  if (resolvedNotes.length < 3) {
+    return res.status(400).json({
+      error: 'A clear rejection reason (minimum 3 characters) is required when declining a withdrawal application.',
+      error_code: 'REJECTION_REASON_REQUIRED',
+    });
+  }
   const nowIso = new Date().toISOString();
-  const resolvedNotes = typeof notes === 'string' && notes.trim() ? notes.trim() : 'Withdrawal application declined by registered Home Branch Manager.';
   const resolvedCode = typeof reason_code === 'string' && reason_code.trim() ? reason_code.trim() : 'HOME_BRANCH_REJECTED';
 
   const decision: WithdrawalApplicationDecision = {
@@ -3355,7 +3612,11 @@ app.post('/api/v1/notifications/read-all', requireOperator, (req: AuthenticatedR
     }
   }
 
-  broadcastRealtimeEvent('notification:read', { all: true, operator_id: operator.id });
+  broadcastRealtimeEvent('notification:read', {
+    all: true,
+    operator_id: operator.id,
+    target_branch_id: operator.branch_id || undefined,
+  });
   res.json({ marked_read: updated });
 });
 
@@ -3373,32 +3634,64 @@ app.post('/api/v1/notifications/:id/read', requireOperator, (req: AuthenticatedR
     notif.read_at = new Date().toISOString();
     notif.read_by_operator_id = operator.id;
     void persistBranchNotification(notif);
-    broadcastRealtimeEvent('notification:read', { notification_id: notif.id });
+    broadcastRealtimeEvent('notification:read', {
+      notification_id: notif.id,
+      target_branch_id: notif.target_branch_id,
+    });
   }
   res.json(notif);
 });
 
 app.get('/api/v1/notifications/stream', (req: Request, res: Response) => {
+  const queryToken =
+    typeof req.query.ticket === 'string'
+      ? req.query.ticket
+      : typeof req.query.token === 'string'
+      ? req.query.token
+      : undefined;
+  const operator =
+    resolveOperatorFromRequest(req) || resolveOperatorFromTokenOrId(queryToken, undefined);
+
+  if (!operator) {
+    return res.status(401).json({
+      error: 'Authentication required for notification stream',
+      error_code: 'UNAUTHENTICATED_STREAM',
+    });
+  }
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
-  sseClients.add(res);
-  res.write(`data: ${JSON.stringify({ type: 'init_sync', data: { connected: true, transport: 'sse' }, timestamp: new Date().toISOString() })}\n\n`);
+  const sseClient: AuthenticatedSseClient = { res, operatorId: operator.id };
+  sseClients.add(sseClient);
+  res.write(
+    `data: ${JSON.stringify({
+      type: 'init_sync',
+      data: {
+        connected: true,
+        transport: 'sse',
+        operator_id: operator.id,
+        branch_id: operator.branch_id,
+        role: operator.role,
+      },
+      timestamp: new Date().toISOString(),
+    })}\n\n`
+  );
 
   const keepAlive = setInterval(() => {
     try {
       res.write(': keep-alive\n\n');
     } catch {
       clearInterval(keepAlive);
-      sseClients.delete(res);
+      sseClients.delete(sseClient);
     }
   }, 15000);
 
   req.on('close', () => {
     clearInterval(keepAlive);
-    sseClients.delete(res);
+    sseClients.delete(sseClient);
   });
 });
 
@@ -4669,39 +4962,225 @@ async function startServer() {
 
     const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
-    server.on('upgrade', (request, socket, head) => {
-      const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
-      if (reqUrl.pathname === '/ws/notifications') {
-        wss.handleUpgrade(request, socket, head, (ws) => {
-          wss.emit('connection', ws, request);
-        });
+    const registerAuthenticatedWsClient = (
+      ws: WebSocket,
+      operator: Operator,
+      clientId: string
+    ): AuthenticatedWsClient => {
+      // Prevent duplicate sockets for same tab/clientId
+      for (const existing of wsClients) {
+        if (existing.operatorId === operator.id && existing.clientId === clientId && existing.ws !== ws) {
+          if (existing.authTimer) clearTimeout(existing.authTimer);
+          wsClients.delete(existing);
+          try {
+            existing.ws.close(1000, 'Superseded by newer client connection');
+          } catch {
+            // ignore
+          }
+        }
       }
-    });
 
-    wss.on('connection', (ws) => {
-      wsClients.add(ws);
+      // Cap concurrent connections per operator to protect against runaway loops
+      const sameOpClients = Array.from(wsClients).filter((c) => c.operatorId === operator.id && c.ws !== ws);
+      if (sameOpClients.length >= 10) {
+        const oldest = sameOpClients[0];
+        if (oldest.authTimer) clearTimeout(oldest.authTimer);
+        wsClients.delete(oldest);
+        try {
+          oldest.ws.close(4008, 'Connection limit exceeded');
+        } catch {
+          // ignore
+        }
+      }
+
+      const record: AuthenticatedWsClient = {
+        ws,
+        operatorId: operator.id,
+        clientId,
+        authenticated: true,
+        connectedAt: Date.now(),
+        lastPongAt: Date.now(),
+      };
+      wsClients.add(record);
+
       try {
         ws.send(
           JSON.stringify({
             type: 'init_sync',
-            data: { connected: true, transport: 'ws' },
+            data: {
+              connected: true,
+              transport: 'ws',
+              operator_id: operator.id,
+              role: operator.role,
+              branch_id: operator.branch_id || null,
+            },
             timestamp: new Date().toISOString(),
           })
         );
       } catch {
-        // ignore closed socket on initial handshake
+        wsClients.delete(record);
       }
 
-      ws.on('close', () => {
-        wsClients.delete(ws);
+      return record;
+    };
+
+    const wsHeartbeatInterval = setInterval(() => {
+      const now = Date.now();
+      for (const client of wsClients) {
+        if (now - client.lastPongAt > 65000) {
+          if (client.authTimer) clearTimeout(client.authTimer);
+          wsClients.delete(client);
+          try {
+            client.ws.terminate();
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        if (client.ws.readyState === WebSocket.OPEN) {
+          try {
+            client.ws.ping();
+          } catch {
+            if (client.authTimer) clearTimeout(client.authTimer);
+            wsClients.delete(client);
+          }
+        }
+      }
+    }, 25000);
+
+    server.on('upgrade', (request, socket, head) => {
+      const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      if (reqUrl.pathname !== '/ws/notifications') {
+        return;
+      }
+
+      const originHeader = typeof request.headers.origin === 'string' ? request.headers.origin : undefined;
+      if (!isOriginAllowed(originHeader, request.headers.host)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      const queryTicket = reqUrl.searchParams.get('ticket') || reqUrl.searchParams.get('token') || undefined;
+      const clientId = (reqUrl.searchParams.get('client_id') || `ws_${crypto.randomBytes(4).toString('hex')}`).slice(0, 64);
+
+      let initialOperator: Operator | null = null;
+      if (queryTicket) {
+        initialOperator = resolveOperatorFromTokenOrId(queryTicket, undefined);
+        if (!initialOperator) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      } else if (typeof request.headers.authorization === 'string' || typeof request.headers['x-operator-id'] === 'string') {
+        const bearer = request.headers.authorization?.startsWith('Bearer ')
+          ? request.headers.authorization.slice('Bearer '.length)
+          : undefined;
+        const headerOp = typeof request.headers['x-operator-id'] === 'string' ? request.headers['x-operator-id'] : undefined;
+        initialOperator = resolveOperatorFromTokenOrId(bearer, headerOp);
+        if ((bearer || headerOp) && !initialOperator) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      }
+
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request, initialOperator, clientId);
       });
-      ws.on('error', () => {
-        wsClients.delete(ws);
+    });
+
+    wss.on('connection', (ws: WebSocket, _request: any, initialOperator: Operator | null, clientId: string) => {
+      let clientRecord: AuthenticatedWsClient | null = null;
+
+      const cleanupClient = () => {
+        if (clientRecord) {
+          if (clientRecord.authTimer) clearTimeout(clientRecord.authTimer);
+          wsClients.delete(clientRecord);
+          clientRecord = null;
+        }
+      };
+
+      if (initialOperator) {
+        clientRecord = registerAuthenticatedWsClient(ws, initialOperator, clientId);
+      } else {
+        // Require first-frame auth message within 3 seconds; reject unauthenticated connections
+        const pendingRecord: AuthenticatedWsClient = {
+          ws,
+          operatorId: '',
+          clientId,
+          authenticated: false,
+          connectedAt: Date.now(),
+          lastPongAt: Date.now(),
+        };
+        pendingRecord.authTimer = setTimeout(() => {
+          if (!pendingRecord.authenticated) {
+            try {
+              ws.close(4401, 'Authentication required');
+            } catch {
+              // ignore
+            }
+          }
+        }, 3000);
+        clientRecord = pendingRecord;
+      }
+
+      ws.on('pong', () => {
+        if (clientRecord) {
+          clientRecord.lastPongAt = Date.now();
+        }
       });
+
+      ws.on('message', (rawMsg) => {
+        let parsed: any = null;
+        try {
+          parsed = JSON.parse(rawMsg.toString('utf-8'));
+        } catch {
+          return;
+        }
+        if (!parsed || typeof parsed !== 'object') return;
+
+        if (parsed.type === 'ping') {
+          if (clientRecord) clientRecord.lastPongAt = Date.now();
+          if (clientRecord?.authenticated && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'pong', timestamp: new Date().toISOString() }));
+          }
+          return;
+        }
+
+        if (parsed.type === 'auth') {
+          const authToken =
+            typeof parsed.ticket === 'string'
+              ? parsed.ticket
+              : typeof parsed.token === 'string'
+              ? parsed.token
+              : undefined;
+          const resolvedOp = resolveOperatorFromTokenOrId(authToken, undefined);
+          if (!resolvedOp) {
+            try {
+              ws.close(4401, 'Invalid or expired WebSocket credentials');
+            } catch {
+              // ignore
+            }
+            cleanupClient();
+            return;
+          }
+          if (clientRecord?.authTimer) clearTimeout(clientRecord.authTimer);
+          const resolvedCid =
+            typeof parsed.client_id === 'string' && parsed.client_id.trim()
+              ? parsed.client_id.trim().slice(0, 64)
+              : clientId;
+          clientRecord = registerAuthenticatedWsClient(ws, resolvedOp, resolvedCid);
+        }
+      });
+
+      ws.on('close', cleanupClient);
+      ws.on('error', cleanupClient);
     });
 
     const shutdown = () => {
       console.log('Shutting down server...');
+      clearInterval(wsHeartbeatInterval);
       wss.close();
       if (pgPool) {
         void pgPool.end();

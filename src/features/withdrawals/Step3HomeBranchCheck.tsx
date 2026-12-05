@@ -38,7 +38,7 @@ export const Step3HomeBranchCheck: React.FC<Step3Props> = ({
   onOpenHomeBranchDashboard,
   onBack,
 }) => {
-  const { lastEvent, refreshNotifications } = useNotifications();
+  const { lastEvent, refreshNotifications, connectionStatus } = useNotifications();
   const [loading, setLoading] = useState<boolean>(false);
   const [response, setResponse] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
@@ -474,7 +474,11 @@ export const Step3HomeBranchCheck: React.FC<Step3Props> = ({
                         Real-time notification dispatched to {application.home_branch_name}
                       </p>
                       <p className="text-[11px] text-[#64748B] mt-0.5 leading-relaxed">
-                        Awaiting registered Home Branch Manager approval. This screen updates automatically over WebSocket as soon as a decision is recorded.
+                        {connectionStatus === 'connected'
+                          ? 'Awaiting registered Home Branch Manager approval. Live WebSocket connected — this screen updates immediately when a decision is recorded.'
+                          : connectionStatus === 'polling'
+                          ? 'Awaiting registered Home Branch Manager approval. Using controlled 10s polling sync while live WebSocket is unavailable.'
+                          : 'Awaiting registered Home Branch Manager approval. Connecting real-time update channel...'}
                       </p>
                     </div>
                   </div>

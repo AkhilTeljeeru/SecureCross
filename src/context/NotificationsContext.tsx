@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { BranchNotification, WithdrawalApplication } from '../api/types';
-import { api } from '../api/client';
+import { api, ApiError, getAccessToken } from '../api/client';
+import { resolveNotificationsWsUrl } from '../config/env';
 import { useAuth } from './AuthContext';
 
 export interface RealtimeApplicationEvent {
@@ -10,6 +11,16 @@ export interface RealtimeApplicationEvent {
   timestamp: string;
 }
 
+export type RealtimeConnectionStatus =
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'polling'
+  | 'disconnected'
+  | 'unauthorized';
+
+export type RealtimeTransport = 'ws' | 'polling' | 'none';
+
 interface NotificationsContextType {
   notifications: BranchNotification[];
   unreadCount: number;
@@ -18,13 +29,30 @@ interface NotificationsContextType {
   pendingHomeBranchCount: number;
   lastEvent: RealtimeApplicationEvent | null;
   toastNotification: BranchNotification | null;
+  connectionStatus: RealtimeConnectionStatus;
+  transport: RealtimeTransport;
+  reconnectAttempts: number;
   dismissToast: () => void;
   refreshNotifications: () => Promise<void>;
   markRead: (id: string) => Promise<void>;
   markAllRead: () => Promise<void>;
+  reconnectRealtime: () => void;
 }
 
+const MAX_WS_RETRIES = 5;
+const BASE_BACKOFF_MS = 1500;
+const MAX_BACKOFF_MS = 30000;
+const FALLBACK_POLL_INTERVAL_MS = 10000;
+const WS_KEEPALIVE_INTERVAL_MS = 25000;
+
 const NotificationsContext = createContext<NotificationsContextType | undefined>(undefined);
+
+function generateClientId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `sc_tab_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export const NotificationsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { operator } = useAuth();
@@ -35,8 +63,15 @@ export const NotificationsProvider: React.FC<{ children: React.ReactNode }> = ({
   const [pendingHomeBranchCount, setPendingHomeBranchCount] = useState<number>(0);
   const [lastEvent, setLastEvent] = useState<RealtimeApplicationEvent | null>(null);
   const [toastNotification, setToastNotification] = useState<BranchNotification | null>(null);
+  const [connectionStatus, setConnectionStatus] = useState<RealtimeConnectionStatus>('disconnected');
+  const [transport, setTransport] = useState<RealtimeTransport>('none');
+  const [reconnectAttempts, setReconnectAttempts] = useState<number>(0);
+  const [manualReconnectTrigger, setManualReconnectTrigger] = useState<number>(0);
+
   const toastTimerRef = useRef<number | null>(null);
   const seenNotifIdsRef = useRef<Set<string>>(new Set());
+  const wsRef = useRef<WebSocket | null>(null);
+  const clientIdRef = useRef<string>(generateClientId());
 
   const showToastIfNew = useCallback(
     (incomingNotif?: BranchNotification) => {
@@ -78,33 +113,96 @@ export const NotificationsProvider: React.FC<{ children: React.ReactNode }> = ({
   }, [operator]);
 
   useEffect(() => {
-    refreshNotifications();
+    void refreshNotifications();
   }, [refreshNotifications, operator?.id, operator?.branch_id]);
 
-  // Real-time WebSocket push + automatic SSE fallback
+  // Authenticated WebSocket push with duplicate guard, bounded exponential backoff, and controlled polling fallback
   useEffect(() => {
-    if (!operator) return;
+    if (!operator) {
+      setConnectionStatus('disconnected');
+      setTransport('none');
+      setReconnectAttempts(0);
+      return;
+    }
 
-    let ws: WebSocket | null = null;
-    let sse: EventSource | null = null;
-    let reconnectTimer: number | null = null;
     let closed = false;
-    let wsConnectedOnce = false;
-    let backoffMs = 1500;
+    let retryCount = 0;
+    let reconnectTimer: number | null = null;
+    let pollTimer: number | null = null;
+    let pingTimer: number | null = null;
+
+    const clearTimers = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (pingTimer !== null) {
+        window.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+    };
+
+    const closeActiveSocket = (reason = 'Closing previous connection') => {
+      if (pingTimer !== null) {
+        window.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      const existing = wsRef.current;
+      if (existing) {
+        wsRef.current = null;
+        try {
+          existing.onopen = null;
+          existing.onmessage = null;
+          existing.onerror = null;
+          existing.onclose = null;
+          if (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING) {
+            existing.close(1000, reason);
+          }
+        } catch {
+          // ignore close errors
+        }
+      }
+    };
+
+    const startPollingFallback = () => {
+      if (closed || pollTimer !== null) return;
+      setConnectionStatus('polling');
+      setTransport('polling');
+
+      const executePoll = () => {
+        if (closed) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          return;
+        }
+        void refreshNotifications();
+      };
+
+      executePoll();
+      pollTimer = window.setInterval(executePoll, FALLBACK_POLL_INTERVAL_MS);
+    };
 
     const handleRealtimePayload = (raw: string) => {
       try {
         const parsed = JSON.parse(raw);
         const evtType = parsed?.type;
-        if (!evtType) return;
+        if (!evtType || evtType === 'pong') return;
+
+        if (evtType === 'init_sync') {
+          setConnectionStatus('connected');
+          setTransport('ws');
+          return;
+        }
 
         if (
           evtType === 'withdrawal_application:submitted' ||
           evtType === 'withdrawal_application:decided' ||
           evtType === 'notification:created' ||
           evtType === 'notification:read' ||
-          evtType === 'transaction:updated' ||
-          evtType === 'init_sync'
+          evtType === 'transaction:updated'
         ) {
           if (parsed?.data?.notification) {
             showToastIfNew(parsed.data.notification as BranchNotification);
@@ -118,87 +216,167 @@ export const NotificationsProvider: React.FC<{ children: React.ReactNode }> = ({
           void refreshNotifications();
         }
       } catch {
-        // ignore keep-alive or malformed messages
+        // ignore keep-alive or malformed payloads
       }
     };
 
-    const startSseFallback = () => {
-      if (closed || sse) return;
-      try {
-        sse = new EventSource('/api/v1/notifications/stream');
-        sse.onmessage = (e) => {
-          handleRealtimePayload(e.data);
-        };
-        sse.onerror = () => {
-          sse?.close();
-          sse = null;
-        };
-      } catch {
-        // ignore if EventSource unavailable
-      }
-    };
-
-    const connectWs = () => {
+    const scheduleReconnectOrFallback = (closeCode?: number) => {
       if (closed) return;
+
+      if (closeCode === 4401 || closeCode === 4403) {
+        setConnectionStatus('unauthorized');
+        setTransport('none');
+        return;
+      }
+
+      if (retryCount >= MAX_WS_RETRIES) {
+        startPollingFallback();
+        return;
+      }
+
+      retryCount += 1;
+      setReconnectAttempts(retryCount);
+      setConnectionStatus('reconnecting');
+
+      const jitterMs = Math.floor(Math.random() * 500);
+      const delayMs = Math.min(BASE_BACKOFF_MS * Math.pow(2, retryCount - 1), MAX_BACKOFF_MS) + jitterMs;
+
+      reconnectTimer = window.setTimeout(() => {
+        void connectWs();
+      }, delayMs);
+    };
+
+    const connectWs = async () => {
+      if (closed) return;
+
+      closeActiveSocket('Replacing socket before reconnect');
+      setConnectionStatus(retryCount > 0 ? 'reconnecting' : 'connecting');
+
+      let ticket: string | null = null;
+      let fallbackToken: string | null = null;
+
       try {
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        ws = new WebSocket(`${protocol}//${window.location.host}/ws/notifications`);
+        const ticketRes = await api.createWsTicket();
+        ticket = ticketRes.ticket;
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          setConnectionStatus('unauthorized');
+          setTransport('none');
+          return;
+        }
+        // Backward compatibility if backend build does not expose /auth/ws-ticket yet
+        fallbackToken = getAccessToken();
+      }
 
-        ws.onopen = () => {
-          wsConnectedOnce = true;
-          backoffMs = 1500;
-          if (sse) {
-            sse.close();
-            sse = null;
+      if (closed) return;
+
+      let wsUrl: string;
+      try {
+        wsUrl = resolveNotificationsWsUrl({
+          ticket,
+          clientId: clientIdRef.current,
+        });
+      } catch (err) {
+        console.error('Invalid WebSocket URL configuration', err);
+        startPollingFallback();
+        return;
+      }
+
+      try {
+        const socket = new WebSocket(wsUrl);
+        wsRef.current = socket;
+
+        socket.onopen = () => {
+          if (closed || wsRef.current !== socket) {
+            socket.close(1000, 'Stale socket');
+            return;
           }
+          retryCount = 0;
+          setReconnectAttempts(0);
+          if (pollTimer !== null) {
+            window.clearInterval(pollTimer);
+            pollTimer = null;
+          }
+
+          if (!ticket && fallbackToken) {
+            try {
+              socket.send(
+                JSON.stringify({
+                  type: 'auth',
+                  token: fallbackToken,
+                  client_id: clientIdRef.current,
+                })
+              );
+            } catch {
+              // ignore
+            }
+          }
+
+          setConnectionStatus('connected');
+          setTransport('ws');
+
+          pingTimer = window.setInterval(() => {
+            if (socket.readyState === WebSocket.OPEN) {
+              try {
+                socket.send(JSON.stringify({ type: 'ping' }));
+              } catch {
+                // ignore
+              }
+            }
+          }, WS_KEEPALIVE_INTERVAL_MS);
         };
 
-        ws.onmessage = (e) => {
-          handleRealtimePayload(e.data);
+        socket.onmessage = (event) => {
+          if (wsRef.current !== socket) return;
+          handleRealtimePayload(event.data);
         };
 
-        ws.onerror = () => {
-          if (!wsConnectedOnce) {
-            startSseFallback();
-          }
+        socket.onerror = () => {
+          // Handled via onclose lifecycle with bounded backoff & polling fallback
         };
 
-        ws.onclose = () => {
-          if (closed) return;
-          if (!wsConnectedOnce) {
-            startSseFallback();
+        socket.onclose = (event) => {
+          if (wsRef.current === socket) {
+            wsRef.current = null;
           }
-          reconnectTimer = window.setTimeout(() => {
-            backoffMs = Math.min(backoffMs * 1.5, 15000);
-            connectWs();
-          }, backoffMs);
+          if (pingTimer !== null) {
+            window.clearInterval(pingTimer);
+            pingTimer = null;
+          }
+          if (!closed) {
+            scheduleReconnectOrFallback(event.code);
+          }
         };
       } catch {
-        startSseFallback();
+        scheduleReconnectOrFallback();
       }
     };
 
-    connectWs();
+    void connectWs();
+
+    const handleVisibilityChange = () => {
+      if (
+        !closed &&
+        document.visibilityState === 'visible' &&
+        pollTimer !== null
+      ) {
+        void refreshNotifications();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       closed = true;
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      if (ws) {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-      }
-      if (sse) {
-        try {
-          sse.close();
-        } catch {
-          // ignore
-        }
-      }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      clearTimers();
+      closeActiveSocket('NotificationsProvider cleanup');
     };
-  }, [operator?.id, refreshNotifications, showToastIfNew]);
+  }, [operator?.id, operator?.branch_id, manualReconnectTrigger, refreshNotifications, showToastIfNew]);
+
+  const reconnectRealtime = useCallback(() => {
+    setReconnectAttempts(0);
+    setManualReconnectTrigger((c) => c + 1);
+  }, []);
 
   const markRead = async (id: string) => {
     try {
@@ -236,10 +414,14 @@ export const NotificationsProvider: React.FC<{ children: React.ReactNode }> = ({
         pendingHomeBranchCount,
         lastEvent,
         toastNotification,
+        connectionStatus,
+        transport,
+        reconnectAttempts,
         dismissToast,
         refreshNotifications,
         markRead,
         markAllRead,
+        reconnectRealtime,
       }}
     >
       {children}
